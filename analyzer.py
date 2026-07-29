@@ -2862,15 +2862,19 @@ def generate_dashboard(symbols):
                     Customize focus alerts parameters. This panel screens triggered alerts based on minimum Volume Ratio, Severity, and type.
                 </div>
                 
-                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 16px;">
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px; margin-bottom: 16px; align-items: end;">
                     <div class="form-group" style="margin-bottom: 0; grid-column: span 2;">
                         <label for="inp-focus-preset">🏆 Mined Pattern Presets</label>
                         <select id="inp-focus-preset" onchange="applyFocusPreset()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="NONE" selected>Select a Mined Pattern Confluence Preset...</option>
                             <option value="BULLISH_CONFLUENCE">🟢 Bullish Confluence (RSI 50-70 | PCR < 0.8 | Futures OI Δ >= +3.0% | Vol Ratio >= 100%) - Win Rate: 56.8%</option>
                             <option value="BEARISH_CONFLUENCE">🔴 Bearish Confluence (RSI 50-70 | PCR 0.8-1.2 | Futures OI Δ < 0% | Vol Ratio >= 100%) - Win Rate: 60.0%</option>
+                            <option value="SMART_MONEY_CONFLUENCE">💎 Smart Money Confluence (PCR >= 0.8 | Vol Ratio >= 100% | RSI < 65)</option>
                             <option value="CLEAR">🔄 Reset / Clear Filters</option>
                         </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0; grid-column: span 1;">
+                        <button onclick="applySmartMoneyFilters()" class="btn-reset-filters" style="width: 100%; padding: 8px 12px; height: 38px; background: #3b82f6; border: none; font-weight: bold; color: white; box-shadow: 0 4px 12px rgba(59, 130, 246, 0.25); display: flex; align-items: center; justify-content: center; gap: 6px; cursor: pointer;">💎 Apply Smart Money Filters</button>
                     </div>
                 </div>
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 16px;">
@@ -4056,6 +4060,16 @@ def generate_dashboard(symbols):
                 document.getElementById('inp-focus-vol-ratio').value = 100;
                 document.getElementById('inp-focus-type').value = 'BEARISH_CROSSOVER';
                 document.getElementById('inp-focus-severity').value = 'INFO';
+            }} else if (preset === 'SMART_MONEY_CONFLUENCE') {{
+                document.getElementById('inp-focus-min-rsi').value = 0;
+                document.getElementById('inp-focus-max-rsi').value = 65;
+                document.getElementById('inp-focus-min-pcr').value = 0.8;
+                document.getElementById('inp-focus-max-pcr').value = 99.0;
+                document.getElementById('inp-focus-min-oi-chg').value = -99;
+                document.getElementById('inp-focus-max-oi-chg').value = 999;
+                document.getElementById('inp-focus-vol-ratio').value = 100;
+                document.getElementById('inp-focus-type').value = 'ALL';
+                document.getElementById('inp-focus-severity').value = 'INFO';
             }} else if (preset === 'CLEAR') {{
                 document.getElementById('inp-focus-min-rsi').value = 0;
                 document.getElementById('inp-focus-max-rsi').value = 100;
@@ -4069,6 +4083,11 @@ def generate_dashboard(symbols):
                 document.getElementById('inp-focus-preset').value = 'NONE';
             }}
             renderFocusAlerts();
+        }}
+
+        function applySmartMoneyFilters() {{
+            document.getElementById('inp-focus-preset').value = 'SMART_MONEY_CONFLUENCE';
+            applyFocusPreset();
         }}
 
         function renderFocusAlerts() {{
