@@ -73,6 +73,52 @@ def generate_dryup_analysis(sym, price, day_chg, vol, avg_vol, macd, hist, macd_
 
     return " | ".join(points)
 
+def check_multiday_accumulation(symbol, lat_time, conn):
+    cursor = conn.cursor()
+    today_date = lat_time.split()[0]
+    
+    # Fetch last 5 distinct dates before today's date
+    cursor.execute("""
+        SELECT timestamp, price, day_change, volume, average_volume, futures_oi
+        FROM macd_records
+        WHERE symbol = ? AND SUBSTR(timestamp, 1, 10) < ?
+          AND timestamp IN (
+              SELECT MAX(timestamp) 
+              FROM macd_records 
+              WHERE symbol = ? AND SUBSTR(timestamp, 1, 10) < ?
+              GROUP BY SUBSTR(timestamp, 1, 10)
+          )
+        ORDER BY timestamp DESC
+        LIMIT 5
+    """, (symbol, today_date, symbol, today_date))
+    rows = cursor.fetchall()
+    
+    if len(rows) < 3:
+        return False, ""
+        
+    has_dryup = False
+    dryup_dates = []
+    abs_changes = []
+    
+    for r_time, r_price, r_change, r_vol, r_avg_vol, r_oi in rows:
+        if r_change is not None:
+            abs_changes.append(abs(r_change))
+        if r_vol is not None and r_avg_vol is not None and r_avg_vol > 0:
+            ratio = (r_vol / r_avg_vol) * 100
+            if ratio < 60.0:
+                has_dryup = True
+                dryup_dates.append(r_time.split()[0])
+                
+    if not has_dryup:
+        return False, ""
+        
+    # Check for price compression (avg absolute change of last 5 days <= 2.0%)
+    avg_change = sum(abs_changes) / len(abs_changes) if abs_changes else 0.0
+    if avg_change > 2.0:
+        return False, ""
+        
+    return True, f"VDU on {', '.join(dryup_dates)} with tight avg price change ({avg_change:.2f}%)"
+
 def check_breakout_indication(sym, price, day_chg, vol, avg_vol, macd, hist, macd_day, hist_day, rsi_day, pcr, fut_oi_chg, hist_45):
     ratio = (vol / avg_vol) * 100 if avg_vol and vol else 100
     
@@ -935,6 +981,52 @@ def analyze_all_symbols(symbols):
                     f_log.write(json.dumps(dry_alert) + "\n")
                 print(f"🔔 [{dry_alert['severity']}] {symbol}: {dry_alert['message']}")
 
+        # Check Multiday Accumulation Breakout Alert independently
+        has_accum, accum_msg = check_multiday_accumulation(symbol, lat_time, conn)
+        is_breakout_today = (
+            alert_type in ("BULLISH_CROSSOVER", "MACD_INCREASE", "MOMENTUM_START") or
+            (lat_day_change is not None and lat_day_change > 0.5 and lat_vol is not None and lat_avg_vol is not None and (lat_vol / lat_avg_vol) > 1.2)
+        )
+        if has_accum and is_breakout_today:
+            if not has_alert_today(symbol, "MULTIDAY_ACCUMULATION"):
+                accum_alert = {
+                    "timestamp": timestamp_str,
+                    "symbol": symbol,
+                    "price": lat_price,
+                    "day_change": lat_day_change,
+                    "alert_type": "MULTIDAY_ACCUMULATION",
+                    "message": f"💎 Multiday Accumulation Breakout: {accum_msg}",
+                    "severity": "CRITICAL",
+                    "macd_line": lat_macd,
+                    "signal_line": lat_signal,
+                    "histogram": lat_hist,
+                    "macd_change": macd_diff,
+                    "histogram_change": hist_diff,
+                    "rsi": lat_rsi,
+                    "volume": lat_vol,
+                    "average_volume": lat_avg_vol,
+                    "total_ce_oi": lat_ce_oi,
+                    "total_pe_oi": lat_pe_oi,
+                    "pcr": lat_pcr,
+                    "futures_oi": lat_fut_oi,
+                    "futures_oi_change_pct": lat_fut_oi_chg,
+                    "rsi_30": lat_rsi_30,
+                    "rsi_60": lat_rsi_60,
+                    "macd_day": lat_macd_day,
+                    "macd_signal_day": lat_macd_signal_day,
+                    "macd_hist_day": lat_macd_hist_day,
+                    "rsi_day": lat_rsi_day,
+                    "macd_45": lat_macd_45,
+                    "macd_signal_45": lat_macd_signal_45,
+                    "macd_hist_45": lat_macd_hist_45
+                }
+                accum_alert = apply_adaptive_filter(accum_alert, config)
+                accum_alert = tag_high_probability_big_mover(accum_alert)
+                alerts_triggered.append(accum_alert)
+                with open(ALERTS_LOG_PATH, "a") as f_log:
+                    f_log.write(json.dumps(accum_alert) + "\n")
+                print(f"🔔 [{accum_alert['severity']}] {symbol}: {accum_alert['message']}")
+
         # Check High Volume Ratio Alert independently
         if lat_vol is not None and lat_avg_vol is not None and lat_avg_vol > 0:
             vol_ratio = lat_vol / lat_avg_vol
@@ -1132,7 +1224,7 @@ def run_eod_retrospective(date_str=None, force=False):
             status = "NEUTRAL"
             reason = ""
             
-            if alert_type in ("BULLISH_CROSSOVER", "MOMENTUM_START", "MACD_INCREASE", "HISTOGRAM_ACCELERATING"):
+            if alert_type in ("BULLISH_CROSSOVER", "MOMENTUM_START", "MACD_INCREASE", "HISTOGRAM_ACCELERATING", "MULTIDAY_ACCUMULATION"):
                 if pct_change >= 0.8:
                     status = "SUCCESS"
                 elif pct_change <= -0.5:
@@ -1241,6 +1333,7 @@ def run_eod_retrospective(date_str=None, force=False):
 def generate_dashboard(symbols):
     config = load_config()
     alert_types_meta = [
+        ("MULTIDAY_ACCUMULATION", "💎 Multiday Accumulation Breakout"),
         ("BULLISH_CROSSOVER", "🐂 Bullish Crossover"),
         ("BEARISH_CROSSOVER", "🐻 Bearish Crossover"),
         ("MOMENTUM_START", "🔥 Momentum Start (Critical)"),
