@@ -1501,7 +1501,7 @@ def generate_dashboard(symbols):
             idx = bisect_right(ts_arr, ts)
             if idx >= len(px_arr):
                 live_ret = ((lat_px - entry) / entry * 100.0) if side == 'BUY' else ((entry - lat_px) / entry * 100.0)
-                return round(lat_px, 2), round(live_ret, 2), ('EOD' if has_retro else 'ACTIVE'), None, 0.0, 0.0
+                return round(lat_px, 2), round(live_ret, 2), ('EOD' if has_retro else 'ACTIVE'), ts_arr[-1][11:16], 0.0, 0.0
             mfe = -999.0
             mae = 999.0
             hit_state = None
@@ -1522,6 +1522,7 @@ def generate_dashboard(symbols):
             if hit_state is None:
                 live_ret = ((lat_px - entry) / entry * 100.0) if side == 'BUY' else ((entry - lat_px) / entry * 100.0)
                 hit_state = 'EOD' if has_retro else 'ACTIVE'
+                hit_time = ts_arr[-1][11:16]
                 hit_ret = round(live_ret, 2)
             return round(lat_px, 2), round(hit_ret, 2), hit_state, hit_time, round(mfe, 2), round(mae, 2)
 
@@ -5277,9 +5278,12 @@ def generate_dashboard(symbols):
             let htmlOut = '';
             for (const r of displayRows) {{
                 const [ts, sym, setupCode, side, p, tpPct, slPct, latPx, simRet, simState, hitTime, mfe, mae, dc, h45, hd, vr] = r;
+                const entryDate = (ts || '').slice(0, 10);
+                const entryTimeSec = (ts || '').slice(11, 19);
+                const entryTimeMin = (ts || '').slice(11, 16);
                 const isSell = (side === 'SELL');
                 const actionColor = isSell ? '#ef4444' : '#10b981';
-                const actionLabel = isSell ? '🔴 SELL' : '🟢 BUY';
+                const actionLabel = isSell ? `🔴 SELL @ ${{entryTimeMin}}` : `🟢 BUY @ ${{entryTimeMin}}`;
 
                 const tgtPx = p !== null ? (isSell ? p * (1 - tpPct / 100) : p * (1 + tpPct / 100)) : null;
                 const slPx = p !== null ? (isSell ? p * (1 + slPct / 100) : p * (1 - slPct / 100)) : null;
@@ -5293,10 +5297,10 @@ def generate_dashboard(symbols):
                     stLabel = `🛑 SL @ ${{hitTime || ''}}`;
                     stColor = '#ef4444';
                 }} else if (simState === 'ACTIVE') {{
-                    stLabel = '🔵 ACTIVE';
+                    stLabel = hitTime ? `🔵 ACTIVE @ ${{hitTime}}` : '🔵 ACTIVE';
                     stColor = '#60a5fa';
                 }} else {{
-                    stLabel = '⏱️ EOD EXIT';
+                    stLabel = hitTime ? `⏱️ EOD @ ${{hitTime}}` : '⏱️ EOD EXIT';
                     stColor = '#9ca3af';
                 }}
 
@@ -5312,8 +5316,8 @@ def generate_dashboard(symbols):
 
                 htmlOut += `
                 <tr>
-                    <td style="font-size: 12px;">${{ts}}</td>
-                    <td><span style="color: ${{actionColor}}; font-weight: bold; background: ${{actionColor}}18; padding: 3px 8px; border-radius: 6px; font-size: 11px;">${{actionLabel}}</span></td>
+                    <td style="font-size: 12px;"><strong style="color:#fff;">${{entryTimeSec}}</strong> <span style="font-size:10px; color:var(--text-muted);">${{entryDate}}</span></td>
+                    <td><span style="color: ${{actionColor}}; font-weight: bold; background: ${{actionColor}}18; padding: 3px 8px; border-radius: 6px; font-size: 11px; white-space: nowrap;">${{actionLabel}}</span></td>
                     <td style="font-weight: bold; color: #fff;">${{sym}}</td>
                     <td style="font-weight: 600;">${{p !== null ? '₹' + p.toFixed(2) : '—'}}</td>
                     <td style="color: #10b981; font-weight: 600;">${{tgtPx !== null ? '₹' + tgtPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(${{tpPct}}%)</span></td>
@@ -5440,8 +5444,8 @@ def generate_dashboard(symbols):
                         <table>
                             <thead>
                                 <tr>
-                                    <th>Time</th>
-                                    <th>Action</th>
+                                    <th>Signal Entry Time</th>
+                                    <th>Action &amp; Entry Time</th>
                                     <th>Symbol</th>
                                     <th>Entry ₹</th>
                                     <th>Target ₹</th>
