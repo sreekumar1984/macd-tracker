@@ -1444,214 +1444,11 @@ def generate_dashboard(symbols):
     except Exception as e:
         print(f"Error loading retrospectives: {e}")
              
-    # Fetch alerts + intraday bar-by-bar SL/TP path simulation across all dates for Edge Scanner (4 vertical approaches)
+    # Compute the single #1 HighBeta_ORB15 Edge Scanner tickets across the watchlist + DB OI/PCR overlay
     edge_alerts_data = []
     try:
-        from bisect import bisect_right
-
-        cursor.execute("""
-            SELECT timestamp, symbol, price, macd_hist_45
-            FROM macd_records
-            WHERE price > 0 AND substr(timestamp,12,8) BETWEEN '09:15:00' AND '15:30:00'
-            ORDER BY symbol, timestamp
-        """)
-        path_map = {}
-        for p_ts, p_sym, p_px, p_h45 in cursor.fetchall():
-            p_key = (p_ts[:10], p_sym)
-            if p_key not in path_map:
-                path_map[p_key] = ([], [], [])
-            path_map[p_key][0].append(p_ts)
-            path_map[p_key][1].append(p_px)
-            path_map[p_key][2].append(p_h45)
-
-        cursor.execute("""
-            SELECT
-                a.timestamp, a.symbol, a.alert_type, a.price, a.day_change,
-                a.macd_hist_45, a.macd_hist_day, a.volume, a.average_volume,
-                a.futures_oi_change_pct, a.rsi_day,
-                a.histogram, a.macd_day, a.pcr,
-                r.eod_price, r.pct_change, r.status
-            FROM alerts_triggered a
-            LEFT JOIN (
-                SELECT symbol, alert_timestamp, alert_type,
-                       MAX(eod_price) as eod_price, MAX(pct_change) as pct_change, MAX(status) as status
-                FROM alert_retrospectives
-                GROUP BY symbol, alert_timestamp, alert_type
-            ) r ON a.symbol = r.symbol AND a.timestamp = r.alert_timestamp AND a.alert_type = r.alert_type
-            WHERE (
-                (a.alert_type IN ('BULLISH_CROSSOVER', 'MOMENTUM_START', 'MACD_INCREASE', 'HISTOGRAM_ACCELERATING', 'MULTIDAY_ACCUMULATION')
-                 AND (
-                     (a.day_change < 0 AND a.macd_hist_45 > 0)
-                     OR (a.day_change > 1.0 AND a.macd_hist_45 < 0)
-                     OR (a.day_change > 1.0 AND a.macd_hist_45 > 0 AND a.futures_oi_change_pct >= 2.0 AND a.rsi_day > 55)
-                     OR (a.day_change > 0.5 AND a.macd_hist_45 > 0 AND a.futures_oi_change_pct <= -1.0 AND a.rsi_day > 60)
-                     OR (a.day_change >= 0 AND a.day_change <= 1.0 AND a.macd_hist_45 > 0 AND a.macd_hist_day > 0 AND a.rsi_day > 60)
-                     OR (substr(a.timestamp, 12, 5) <= '13:30' AND a.average_volume > 0 AND (a.volume / a.average_volume) * 100.0 > 150.0)
-                     OR (a.day_change > 0.5 AND a.macd_hist_45 > 0 AND a.rsi_day > 55 AND a.average_volume > 0 AND ((a.volume / a.average_volume) * 100.0) / MAX(0.05, MIN(1.0, ((CAST(substr(a.timestamp,12,2) AS REAL) * 60.0 + CAST(substr(a.timestamp,15,2) AS REAL)) - 555.0) / 375.0)) > 250.0)
-                     OR (a.price > 0 AND (a.macd_hist_45 / a.price) * 100.0 > 0.15 AND (a.histogram / a.price) * 100.0 > 0.08 AND a.day_change <= 2.5 AND a.rsi_day > 55)
-                     OR (a.price > 0 AND (a.macd_hist_45 / a.price) * 100.0 > 0.10 AND a.macd_day > 0 AND a.macd_hist_day > 0 AND a.pcr >= 0.70 AND a.day_change <= 2.5)
-                 ))
-                OR (a.alert_type = 'BEARISH_CROSSOVER' AND a.day_change < 0 AND a.macd_hist_45 > 0)
-            )
-            GROUP BY a.symbol, a.timestamp, a.alert_type
-            ORDER BY a.timestamp DESC
-        """)
-
-        edge_bull_types = {
-            'BULLISH_CROSSOVER', 'MOMENTUM_START', 'MACD_INCREASE',
-            'HISTOGRAM_ACCELERATING', 'MULTIDAY_ACCUMULATION'
-        }
-
-        def sim_intraday_trade(dt, sym, ts, entry, side, tp_pct, sl_pct, init_h45, has_retro):
-            p_data = path_map.get((dt, sym))
-            if not p_data or not entry or entry <= 0:
-                return None, None, ('EOD' if has_retro else 'ACTIVE'), None, None, None
-            ts_arr, px_arr, h45_arr = p_data
-            lat_px = px_arr[-1]
-            idx = bisect_right(ts_arr, ts)
-            if idx >= len(px_arr):
-                live_ret = ((lat_px - entry) / entry * 100.0) if side == 'BUY' else ((entry - lat_px) / entry * 100.0)
-                return round(lat_px, 2), round(live_ret, 2), ('EOD' if has_retro else 'ACTIVE'), ts_arr[-1][11:16], 0.0, 0.0
-            mfe = -999.0
-            mae = 999.0
-            hit_state = None
-            hit_time = None
-            hit_ret = None
-            exit_px = None
-            for j in range(idx, len(px_arr)):
-                px = px_arr[j]
-                h45_val = h45_arr[j]
-                r_pct = ((px - entry) / entry * 100.0) if side == 'BUY' else ((entry - px) / entry * 100.0)
-                if r_pct > mfe:
-                    mfe = r_pct
-                if r_pct < mae:
-                    mae = r_pct
-                if hit_state is None:
-                    if r_pct <= -sl_pct:
-                        hit_state, hit_time, hit_ret, exit_px = 'SL_HIT', ts_arr[j][11:16], -sl_pct, px
-                    elif r_pct >= tp_pct:
-                        hit_state, hit_time, hit_ret, exit_px = 'TP_HIT', ts_arr[j][11:16], tp_pct, px
-                    elif side == 'BUY' and init_h45 is not None and init_h45 > 0 and h45_val is not None and h45_val < 0:
-                        hit_state, hit_time, hit_ret, exit_px = 'EXIT_SIGNAL', ts_arr[j][11:16], r_pct, px
-                    elif side == 'SELL' and init_h45 is not None and init_h45 < 0 and h45_val is not None and h45_val > 0:
-                        hit_state, hit_time, hit_ret, exit_px = 'EXIT_SIGNAL', ts_arr[j][11:16], r_pct, px
-            if hit_state is None:
-                live_ret = ((lat_px - entry) / entry * 100.0) if side == 'BUY' else ((entry - lat_px) / entry * 100.0)
-                hit_state = 'EOD' if has_retro else 'ACTIVE'
-                hit_time = ts_arr[-1][11:16]
-                hit_ret = live_ret
-                exit_px = lat_px
-            return round(exit_px, 2), round(hit_ret, 2), hit_state, hit_time, round(mfe, 2), round(mae, 2)
-
-        for erow in cursor.fetchall():
-            e_ts, e_sym, e_at, e_p, e_dc, e_h45, e_hd, e_vol, e_avgv, e_oi, e_rd, e_h15, e_mday, e_pcr, e_ep, e_ret, e_st = erow
-            e_vr = round((e_vol / e_avgv) * 100.0, 1) if (e_vol is not None and e_avgv and e_avgv > 0) else None
-            dt_str = e_ts[:10] if e_ts else ""
-            hhmm_str = e_ts[11:16] if e_ts and len(e_ts) >= 16 else ""
-            clean_sym = e_sym.replace("NSE:", "") if e_sym else ""
-
-            hist45_pct = (e_h45 / e_p * 100.0) if (e_h45 is not None and e_p and e_p > 0) else None
-            hist15_pct = (e_h15 / e_p * 100.0) if (e_h15 is not None and e_p and e_p > 0) else None
-
-            vol_pace = None
-            if e_vr is not None and len(hhmm_str) == 5:
-                try:
-                    mins_open = (int(hhmm_str[:2]) * 60 + int(hhmm_str[3:5])) - 555
-                    day_frac = max(0.05, min(1.0, mins_open / 375.0))
-                    vol_pace = e_vr / day_frac
-                except Exception:
-                    vol_pace = None
-
-            matched_setups = []
-            if e_at in edge_bull_types and e_dc is not None and e_h45 is not None and e_dc < 0 and e_h45 > 0:
-                if e_hd is not None and e_hd > 0:
-                    matched_setups.append(("BUY_DIP_45M", "BUY", 2.0, 1.0))
-                else:
-                    matched_setups.append(("BUY_DIP_45M", "BUY", 1.5, 0.75))
-            if e_at in edge_bull_types and hhmm_str <= "13:30" and e_vr is not None and e_vr > 150.0:
-                matched_setups.append(("BUY_EARLY_VOL", "BUY", 1.0, 0.5))
-            if e_at in edge_bull_types and e_dc is not None and e_h45 is not None and e_dc > 1.0 and e_h45 < 0:
-                matched_setups.append(("SELL_FAKE_BOUNCE", "SELL", 1.2, 0.6))
-            if e_at == "BEARISH_CROSSOVER" and e_dc is not None and e_h45 is not None and e_dc < 0 and e_h45 > 0:
-                matched_setups.append(("BUY_FLIP_BEARCROSS", "BUY", 1.2, 0.6))
-            if (
-                e_at in edge_bull_types
-                and e_dc is not None and e_dc > 1.0
-                and e_h45 is not None and e_h45 > 0
-                and e_oi is not None and e_oi >= 2.0
-                and e_rd is not None and e_rd > 55.0
-            ):
-                matched_setups.append(("BUY_GAP_LONG_BUILDUP", "BUY", 1.5, 0.75))
-            if (
-                e_at in edge_bull_types
-                and vol_pace is not None and vol_pace > 250.0
-                and e_dc is not None and e_dc > 0.5
-                and e_h45 is not None and e_h45 > 0
-                and e_rd is not None and e_rd > 55.0
-            ):
-                matched_setups.append(("BUY_VOL_PACE", "BUY", 1.5, 0.75))
-            if (
-                e_at in edge_bull_types
-                and e_dc is not None and e_dc > 0.5
-                and e_h45 is not None and e_h45 > 0
-                and e_oi is not None and e_oi <= -1.0
-                and e_rd is not None and e_rd > 60.0
-            ):
-                matched_setups.append(("BUY_SHORT_COVER", "BUY", 1.5, 0.75))
-            if (
-                e_at in edge_bull_types
-                and e_dc is not None and 0.0 <= e_dc <= 1.0
-                and e_h45 is not None and e_h45 > 0
-                and e_hd is not None and e_hd > 0
-                and e_rd is not None and e_rd > 60.0
-            ):
-                matched_setups.append(("BUY_QUIET_GREEN_COIL", "BUY", 1.5, 0.75))
-            if (
-                e_at in edge_bull_types
-                and hist45_pct is not None and hist45_pct > 0.15
-                and hist15_pct is not None and hist15_pct > 0.08
-                and e_dc is not None and e_dc <= 2.5
-                and e_rd is not None and e_rd > 55.0
-            ):
-                matched_setups.append(("BUY_DUAL_NORM_IMPULSE", "BUY", 2.0, 1.0))
-            if (
-                e_at in edge_bull_types
-                and hist45_pct is not None and hist45_pct > 0.10
-                and e_mday is not None and e_mday > 0
-                and e_hd is not None and e_hd > 0
-                and e_pcr is not None and e_pcr >= 0.70
-                and e_dc is not None and e_dc <= 2.5
-            ):
-                matched_setups.append(("BUY_TRIPLE_CROWN_PCR", "BUY", 2.0, 1.0))
-
-            for setup_code, side, tp_pct, sl_pct in matched_setups:
-                lat_px, sim_ret, sim_state, hit_time, mfe, mae = sim_intraday_trade(
-                    dt_str, e_sym, e_ts, e_p, side, tp_pct, sl_pct, e_h45, (e_st is not None)
-                )
-                if lat_px is None and e_ep is not None:
-                    lat_px = round(e_ep, 2)
-                if sim_ret is None and e_ret is not None:
-                    sim_ret = round(e_ret, 2)
-
-                edge_alerts_data.append([
-                    e_ts,
-                    clean_sym,
-                    setup_code,
-                    side,
-                    round(e_p, 2) if e_p is not None else None,
-                    tp_pct,
-                    sl_pct,
-                    lat_px,
-                    sim_ret,
-                    sim_state,
-                    hit_time,
-                    mfe,
-                    mae,
-                    round(e_dc, 2) if e_dc is not None else None,
-                    round(e_h45, 2) if e_h45 is not None else None,
-                    round(e_hd, 2) if e_hd is not None else None,
-                    e_vr
-                ])
+        import edge_engine
+        edge_alerts_data = edge_engine.compute_final_edge_tickets(symbols, conn)
     except Exception as e_edge:
         print(f"Error loading edge scanner alerts: {e_edge}")
     edge_alerts_json_str = json.dumps(edge_alerts_data, separators=(',', ':'))
@@ -3301,23 +3098,23 @@ def generate_dashboard(symbols):
         </div>
     </div>
 
-    <!-- Tab: Edge Scanner (Live BUY / SELL Trade Desk — All 4 Approaches Stacked Vertically) -->
+    <!-- Tab: Edge Scanner (Single #1 Final Approach: HighBeta_ORB15) -->
     <div id="tab-edge" class="tab-content">
         <div class="container">
             <!-- Combined KPI Summary Row -->
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 16px; margin-bottom: 20px;">
                 <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
-                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">All Approaches Tickets</span>
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">HighBeta ORB15 Signals</span>
                     <div id="edge-kpi-count" style="font-size: 22px; font-weight: 800; color: #fff; font-family: 'Outfit', sans-serif; margin-top: 4px;">0</div>
-                    <div id="edge-kpi-syms" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">0 BUY | 0 SELL</div>
+                    <div id="edge-kpi-syms" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">0 High Conv | 0 Std</div>
                 </div>
                 <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
-                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Combined Win Rate</span>
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Win Rate (Net of Cost)</span>
                     <div id="edge-kpi-win" style="font-size: 22px; font-weight: 800; color: #10b981; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
-                    <div id="edge-kpi-win-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">TP: 0 | SL: 0</div>
+                    <div id="edge-kpi-win-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">EOD: 0 | SL: 0</div>
                 </div>
                 <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
-                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Combined Profit Factor</span>
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Profit Factor</span>
                     <div id="edge-kpi-pf" style="font-size: 22px; font-weight: 800; color: #60a5fa; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
                     <div id="edge-kpi-pf-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Gross Win / Gross Loss</div>
                 </div>
@@ -3333,19 +3130,19 @@ def generate_dashboard(symbols):
                 </div>
             </div>
 
-            <!-- Common Filters Card (Applies to All 4 Approaches Below) -->
+            <!-- Filter Bar -->
             <div class="card" style="margin-bottom: 20px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
                     <div>
-                        <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Live BUY / SELL Trade Desk</h2>
+                        <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Final Approach: HighBeta ORB15 (60d Validated)</h2>
                         <div style="font-size: 12px; color: var(--text-muted);">
-                            All 10 profitable BUY &amp; SELL approaches are shown vertically below with exact Entry, Target, Stop-Loss, Exit Signal, and live 30s status. Filters below apply across all sections.
+                            60d Proven Engine (ALL 219 F&amp;O Stocks): Daily ATR% &ge; 2.75% + 09:30–10:30 ORB15 Break (Close Pos &ge; 60%) + Above VWAP + 15m/45m Momentum + Vol Pace &ge; 135% + Market Breadth &ge; 58% (PCR &lt; 0.55 skipped). Hard SL -1.5% | Hold to 15:15 EOD.
                         </div>
                     </div>
                     <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
                 </div>
 
-                <!-- Common Filter Row -->
+                <!-- Filter Row -->
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin-bottom: 12px; align-items: end;">
                     <div class="form-group" style="margin-bottom: 0;">
                         <label for="inp-edge-date">📅 Date Preset / Older Dates</label>
@@ -3358,35 +3155,33 @@ def generate_dashboard(symbols):
                         <input type="date" id="inp-edge-date-picker" onchange="onEdgeDatePickerChange()" style="width: 100%; padding: 7px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; color-scheme: dark; cursor: pointer;">
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-side">⚡ Action</label>
+                        <label for="inp-edge-side">⭐ Conviction Tier</label>
                         <select id="inp-edge-side" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
-                            <option value="ALL" selected>BUY + SELL</option>
-                            <option value="BUY">🟢 BUY Only</option>
-                            <option value="SELL">🔴 SELL Only</option>
+                            <option value="ALL" selected>All Conviction Tiers</option>
+                            <option value="HIGH CONVICTION">★ High Conviction (Breadth &ge; 65% &amp; Vol &ge; 180%)</option>
+                            <option value="STANDARD">Standard (Breadth &ge; 58% + ATR + ORB15)</option>
                         </select>
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-status">📍 Status / Exit Signal</label>
+                        <label for="inp-edge-status">📍 Status</label>
                         <select id="inp-edge-status" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="ALL" selected>All Statuses</option>
                             <option value="ACTIVE">🔵 HOLD / ACTIVE (Open)</option>
-                            <option value="TP_HIT">✅ BOOK TP</option>
-                            <option value="EXIT_SIGNAL">🚪 EXIT SIGNAL (45m Flip)</option>
-                            <option value="SL_HIT">🛑 CUT SL</option>
-                            <option value="EOD">⏱️ EOD EXIT</option>
+                            <option value="SL_HIT">🛑 CUT SL (-1.5%)</option>
+                            <option value="EOD">⏱️ EOD EXIT (15:15)</option>
                         </select>
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
                         <label for="inp-edge-symbol">🔎 Symbol</label>
-                        <input type="text" id="inp-edge-symbol" placeholder="e.g. RELIANCE" oninput="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                        <input type="text" id="inp-edge-symbol" placeholder="e.g. PRESTIGE" oninput="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
                         <label for="inp-edge-sort">↕️ Sort By</label>
                         <select id="inp-edge-sort" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="time_desc" selected>Time (Newest First)</option>
                             <option value="time_asc">Time (Oldest First)</option>
-                            <option value="ret_desc">Trade P&amp;L (High &rarr; Low)</option>
-                            <option value="vr_desc">Vol Ratio (High &rarr; Low)</option>
+                            <option value="ret_desc">Net P&amp;L (High &rarr; Low)</option>
+                            <option value="vr_desc">Vol Pace (High &rarr; Low)</option>
                             <option value="mfe_desc">Peak MFE (High &rarr; Low)</option>
                         </select>
                     </div>
@@ -3401,16 +3196,16 @@ def generate_dashboard(symbols):
                 <div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: center; padding-top: 10px; border-top: 1px solid var(--border); font-size: 13px;">
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; color: #e2e8f0;">
                         <input type="checkbox" id="inp-edge-dedup" checked onchange="renderEdgeScanner()" style="width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer;">
-                        First ticket per symbol &amp; day per approach (Trade-level deduped)
+                        First signal per symbol &amp; day (Trade-level deduped)
                     </label>
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; color: #e2e8f0;">
                         <input type="checkbox" id="inp-edge-sound" checked onchange="localStorage.setItem('edge_sound_enabled', this.checked)" style="width: 16px; height: 16px; accent-color: #10b981; cursor: pointer;">
-                        🔔 Chime + toast on new live BUY/SELL ticket (30s auto-refresh)
+                        🔔 Chime + toast on new live HighBeta ORB15 signal (30s auto-refresh)
                     </label>
                 </div>
             </div>
 
-            <!-- Vertical Approaches Container (All 4 Rendered Vertically by Default) -->
+            <!-- Final Single-Approach Trade Desk Container -->
             <div id="edge-approaches-container" style="display: flex; flex-direction: column; gap: 20px;">
                 <!-- Populated dynamically via JS -->
             </div>
@@ -5152,73 +4947,18 @@ def generate_dashboard(symbols):
             }}
         }}
 
-        // ── Edge Scanner Tab Logic (4 Vertical Approaches + Common Filters) ──
+        // ── Edge Scanner Tab Logic (Final #1 Approach: HighBeta_ORB15) ──
         let edgeScannerRows = [];
         let seenEdgeTickets = new Set();
-        let seenEdgeExits = new Set();
         let edgeTicketsPrimed = false;
         let edgeDateInitialized = false;
 
         const EDGE_APPROACHES = [
             {{
-                code: 'BUY_DIP_45M',
-                title: '🟢 Approach 1: BUY — Dip into 45M (+Daily) Uptrend',
-                rule: 'Bullish Alert + Day Chg &lt; 0% + 45m Hist &gt; 0 (Target +2.0%/+1.5% | SL -1.0%/-0.75% | Exit on 45m Hist &lt; 0)',
+                code: 'HIGHBETA_ORB15',
+                title: '🏆 FINAL APPROACH: BUY — HighBeta ORB15 + Broad-Market Breadth + OI/PCR',
+                rule: 'ATR% &ge; 2.75% + Gap [-1.2%, +2.0%] + 15m Close &gt; 09:15 High &amp; VWAP (09:30–10:30, Pos &ge; 60%) + 15m Hist% &gt; 0.03 + 45m Rising + Cum Vol Pace &ge; 135% + Breadth &ge; 58% (Skip PCR &lt; 0.55) &bull; Hard SL -1.5% | Hold to 15:15 EOD',
                 accent: '#10b981'
-            }},
-            {{
-                code: 'BUY_EARLY_VOL',
-                title: '⚡ Approach 2: BUY — Early Volume Breakout (&lt; 13:30 IST)',
-                rule: 'Bullish Alert before 13:30 + Vol Ratio &gt; 150% (Target +1.0% | SL -0.5% | Exit if 45m Hist flips &lt; 0)',
-                accent: '#fbbf24'
-            }},
-            {{
-                code: 'SELL_FAKE_BOUNCE',
-                title: '🔴 Approach 3: SELL (Short) — Fade Fake Green Rally',
-                rule: 'Bullish Alert + Day Chg &gt; +1.0% + 45m Hist &lt; 0 (Target +1.2% drop | SL -0.6% rise | Exit on 45m Hist &gt; 0)',
-                accent: '#ef4444'
-            }},
-            {{
-                code: 'BUY_FLIP_BEARCROSS',
-                title: '🔄 Approach 4: BUY — Bear-Trap Shakeout (Flip Bearish Crossover)',
-                rule: 'BEARISH_CROSSOVER + Day Chg &lt; 0% + 45m Hist &gt; 0 (Target +1.2% | SL -0.6% | Exit on 45m Hist &lt; 0)',
-                accent: '#60a5fa'
-            }},
-            {{
-                code: 'BUY_GAP_LONG_BUILDUP',
-                title: '🚀 Approach 5: BUY — Gap &amp; Go Long Buildup (PRESTIGE / MCX / INFY)',
-                rule: 'Bullish Alert + Day Chg &gt; +1.0% + 45m Hist &gt; 0 + Fut OI &Delta; &ge; +2.0% + Daily RSI &gt; 55 (Target +1.5% | SL -0.75% | Exit on 45m Hist &lt; 0)',
-                accent: '#a78bfa'
-            }},
-            {{
-                code: 'BUY_VOL_PACE',
-                title: '🔥 Approach 6: BUY — Morning Volume-Pace Breakout (BSE / WIPRO / INFY)',
-                rule: 'Bullish Alert + Time-Adjusted Vol Pace &gt; 250% + Day Chg &gt; +0.5% + 45m Hist &gt; 0 + Daily RSI &gt; 55 (Target +1.5% | SL -0.75% | Exit on 45m Hist &lt; 0)',
-                accent: '#f97316'
-            }},
-            {{
-                code: 'BUY_SHORT_COVER',
-                title: '🧲 Approach 7: BUY — Short-Covering Squeeze in Uptrend (KFINTECH / ANGELONE / HDFCBANK)',
-                rule: 'Bullish Alert + Day Chg &gt; +0.5% + 45m Hist &gt; 0 + Fut OI &Delta; &le; -1.0% + Daily RSI &gt; 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist &lt; 0)',
-                accent: '#06b6d4'
-            }},
-            {{
-                code: 'BUY_QUIET_GREEN_COIL',
-                title: '💎 Approach 8: BUY — Quiet Green Uptrend Coil (GODREJPROP / NAVINFLUOR)',
-                rule: 'Bullish Alert + Day Chg 0% to +1.0% + 45m Hist &gt; 0 + Daily Hist &gt; 0 + Daily RSI &gt; 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist &lt; 0)',
-                accent: '#ec4899'
-            }},
-            {{
-                code: 'BUY_DUAL_NORM_IMPULSE',
-                title: '⚡ Approach 9: BUY — Dual-Normalized Impulse (3%+ Runner Detector)',
-                rule: 'Bullish Alert + 45m Hist/Price &gt; 0.15% + 15m Hist/Price &gt; 0.08% + Day Chg &le; +2.5% + Daily RSI &gt; 55 (Target +2.0% | SL -1.0% | Exit on 45m Hist &lt; 0)',
-                accent: '#14b8a6'
-            }},
-            {{
-                code: 'BUY_TRIPLE_CROWN_PCR',
-                title: '👑 Approach 10: BUY — Normalized Triple-Crown + Option PCR (PF 6.28)',
-                rule: 'Bullish Alert + 45m Hist/Price &gt; 0.10% + Daily MACD &gt; 0 + Daily Hist &gt; 0 + PCR &ge; 0.70 + Day Chg &le; +2.5% (Target +2.0% | SL -1.0% | Exit on 45m Hist &lt; 0)',
-                accent: '#eab308'
             }}
         ];
 
@@ -5232,22 +4972,14 @@ def generate_dashboard(symbols):
                 edgeScannerRows = [];
             }}
 
-            // Check for brand-new live BUY/SELL entry or EXIT tickets during 30s auto-refresh
             const latestDate = edgeScannerRows.length ? (edgeScannerRows[0][0] || '').slice(0, 10) : '';
             const newTickets = [];
-            const newExits = [];
             for (const r of edgeScannerRows) {{
                 const ticketKey = r[0] + '|' + r[1] + '|' + r[2];
                 if (!seenEdgeTickets.has(ticketKey)) {{
                     seenEdgeTickets.add(ticketKey);
                     if (edgeTicketsPrimed && r[0].slice(0, 10) === latestDate) {{
                         newTickets.push(r);
-                    }}
-                }}
-                if (r[9] === 'EXIT_SIGNAL' && !seenEdgeExits.has(ticketKey)) {{
-                    seenEdgeExits.add(ticketKey);
-                    if (edgeTicketsPrimed && r[0].slice(0, 10) === latestDate) {{
-                        newExits.push(r);
                     }}
                 }}
             }}
@@ -5261,16 +4993,7 @@ def generate_dashboard(symbols):
                 }}
                 if (typeof showToast === 'function') {{
                     const pStr = newest[4] !== null ? '₹' + newest[4].toFixed(2) : '';
-                    showToast(`⚡ ${{newest[3]}} SIGNAL: ${{newest[1]}} @ ${{pStr}} (${{newest[2]}})`, false);
-                }}
-            }} else if (newExits.length > 0) {{
-                const ex = newExits[0];
-                if (soundCb && soundCb.checked && typeof playAudioPattern === 'function') {{
-                    playAudioPattern('bell');
-                }}
-                if (typeof showToast === 'function') {{
-                    const exLabel = ex[3] === 'SELL' ? 'EXIT SHORT' : 'EXIT LONG';
-                    showToast(`🚪 ${{exLabel}}: ${{ex[1]}} @ ${{ex[10] || ''}} (${{ex[8] >= 0 ? '+' : ''}}${{ex[8] !== null ? ex[8].toFixed(2) : '0'}}%)`, false);
+                    showToast(`🏆 HIGHBETA ORB15 BUY: ${{newest[1]}} @ ${{pStr}} (${{newest[5]}})`, false);
                 }}
             }}
             return edgeScannerRows;
@@ -5349,7 +5072,7 @@ def generate_dashboard(symbols):
             if (pillsDiv) {{
                 let pillsHtml = `<span style="font-size: 11px; color: var(--text-muted); margin-right: 4px;">Quick Dates:</span>`;
                 pillsHtml += `<button type="button" class="edge-date-pill" data-date="ALL" onclick="setEdgeDate('ALL')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;">All (${{dates.length}}d)</button>`;
-                dates.forEach((d, idx) => {{
+                dates.slice(0, 8).forEach((d, idx) => {{
                     const label = idx === 0 ? `${{d}} (Latest)` : d;
                     pillsHtml += `<button type="button" class="edge-date-pill" data-date="${{d}}" onclick="setEdgeDate('${{d}}')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;">${{label}}</button>`;
                 }});
@@ -5372,11 +5095,10 @@ def generate_dashboard(symbols):
         }}
 
         function computeEdgeStats(rows) {{
-            const buyCount = rows.filter(r => r[3] === 'BUY').length;
-            const sellCount = rows.filter(r => r[3] === 'SELL').length;
+            const highConvCount = rows.filter(r => r[5] === 'HIGH CONVICTION').length;
+            const stdCount = rows.length - highConvCount;
             const activeCount = rows.filter(r => r[9] === 'ACTIVE').length;
-            const tpCount = rows.filter(r => r[9] === 'TP_HIT').length;
-            const exitCount = rows.filter(r => r[9] === 'EXIT_SIGNAL').length;
+            const eodCount = rows.filter(r => r[9] === 'EOD').length;
             const slCount = rows.filter(r => r[9] === 'SL_HIT').length;
 
             const simRows = rows.filter(r => r[8] !== null && r[8] !== undefined);
@@ -5395,39 +5117,31 @@ def generate_dashboard(symbols):
             const avgMae = maeVals.length > 0 ? maeVals.reduce((a, b) => a + b, 0) / maeVals.length : null;
 
             return {{
-                total: rows.length, buyCount, sellCount, activeCount, tpCount, exitCount, slCount,
+                total: rows.length, highConvCount, stdCount, activeCount, eodCount, slCount,
                 winPct, grossWin, grossLoss, netRet, avgRet, pf, avgMfe, avgMae
             }};
         }}
 
         function buildEdgeRowsHtml(rows) {{
             if (rows.length === 0) {{
-                return '<tr><td colspan="13" style="text-align:center; padding: 24px; color: var(--text-muted);">No tickets match the current common filters for this approach.</td></tr>';
+                return '<tr><td colspan="13" style="text-align:center; padding: 24px; color: var(--text-muted);">No HighBeta ORB15 signals match the current filters.</td></tr>';
             }}
-            const displayRows = rows.slice(0, 250);
+            const displayRows = rows.slice(0, 300);
             let htmlOut = '';
             for (const r of displayRows) {{
-                const [ts, sym, setupCode, side, p, tpPct, slPct, latPx, simRet, simState, hitTime, mfe, mae, dc, h45, hd, vr] = r;
+                const [ts, sym, setupCode, side, p, convTag, slPct, latPx, simRet, simState, hitTime, mfe, mae, atrPct, breadthPct, volPace, oiPct, pcr, gapPct, sigHhmm] = r;
                 const entryDate = (ts || '').slice(0, 10);
-                const entryTimeSec = (ts || '').slice(11, 19);
                 const entryTimeMin = (ts || '').slice(11, 16);
-                const isSell = (side === 'SELL');
-                const actionColor = isSell ? '#ef4444' : '#10b981';
-                const actionLabel = isSell ? `🔴 SELL @ ${{entryTimeMin}}` : `🟢 BUY @ ${{entryTimeMin}}`;
+                const isHighConv = (convTag === 'HIGH CONVICTION');
+                const convBadge = isHighConv
+                    ? '<span style="color:#fbbf24; background:rgba(251,191,36,0.16); padding:2px 7px; border-radius:6px; font-size:10px; font-weight:700;">★ HIGH CONV</span>'
+                    : '<span style="color:#94a3b8; background:rgba(148,163,184,0.12); padding:2px 7px; border-radius:6px; font-size:10px; font-weight:600;">STANDARD</span>';
 
-                const tgtPx = p !== null ? (isSell ? p * (1 - tpPct / 100) : p * (1 + tpPct / 100)) : null;
-                const slPx = p !== null ? (isSell ? p * (1 + slPct / 100) : p * (1 - slPct / 100)) : null;
+                const slPx = p !== null ? p * (1 - slPct / 100) : null;
 
                 let stLabel = simState || 'ACTIVE';
                 let stColor = '#3b82f6';
-                if (simState === 'TP_HIT') {{
-                    stLabel = `✅ BOOK TP @ ${{hitTime || ''}}`;
-                    stColor = '#10b981';
-                }} else if (simState === 'EXIT_SIGNAL') {{
-                    const exSide = isSell ? 'EXIT SHORT' : 'EXIT LONG';
-                    stLabel = `🚪 ${{exSide}} @ ${{hitTime || ''}}`;
-                    stColor = '#f59e0b';
-                }} else if (simState === 'SL_HIT') {{
+                if (simState === 'SL_HIT') {{
                     stLabel = `🛑 CUT SL @ ${{hitTime || ''}}`;
                     stColor = '#ef4444';
                 }} else if (simState === 'ACTIVE') {{
@@ -5435,34 +5149,34 @@ def generate_dashboard(symbols):
                     stColor = '#60a5fa';
                 }} else {{
                     stLabel = hitTime ? `⏱️ EOD @ ${{hitTime}}` : '⏱️ EOD EXIT';
-                    stColor = '#9ca3af';
+                    stColor = '#10b981';
                 }}
 
                 const retStr = simRet !== null && simRet !== undefined ? `${{simRet > 0 ? '+' : ''}}${{simRet.toFixed(2)}}%` : '—';
                 const retColor = simRet === null || simRet === undefined ? 'var(--text-muted)' : simRet > 0 ? '#10b981' : simRet < 0 ? '#ef4444' : '#cbd5e1';
                 const mfeMaeStr = (mfe !== null && mae !== null) ? `+${{mfe.toFixed(1)}}% / ${{mae.toFixed(1)}}%` : '—';
-                const dcStr = dc !== null ? `${{dc > 0 ? '+' : ''}}${{dc.toFixed(2)}}%` : '—';
-                const dcColor = dc > 0 ? '#10b981' : dc < 0 ? '#ef4444' : '#cbd5e1';
-                const h45Str = h45 !== null ? h45.toFixed(2) : '—';
-                const h45Color = h45 > 0 ? '#10b981' : h45 < 0 ? '#ef4444' : '#cbd5e1';
-                const vrStr = vr !== null ? `${{vr.toFixed(1)}}%` : '—';
-                const vrColor = vr >= 150 ? '#fbbf24' : vr >= 100 ? '#10b981' : '#cbd5e1';
+                const atrGapStr = (atrPct !== null ? `${{atrPct.toFixed(2)}}%` : '—') + ' / ' + (gapPct !== null ? `${{gapPct >= 0 ? '+' : ''}}${{gapPct.toFixed(2)}}%` : '—');
+                const brStr = breadthPct !== null ? `${{breadthPct.toFixed(1)}}%` : '—';
+                const vpStr = volPace !== null ? `${{volPace.toFixed(0)}}%` : '—';
+                const vpColor = volPace >= 200 ? '#fbbf24' : '#10b981';
+                const oiStr = oiPct !== null && oiPct !== undefined ? `${{oiPct >= 0 ? '+' : ''}}${{oiPct.toFixed(1)}}%` : '—';
+                const pcrStr = pcr !== null && pcr !== undefined ? pcr.toFixed(2) : '—';
 
                 htmlOut += `
                 <tr>
-                    <td style="font-size: 12px;"><strong style="color:#fff;">${{entryTimeSec}}</strong> <span style="font-size:10px; color:var(--text-muted);">${{entryDate}}</span></td>
-                    <td><span style="color: ${{actionColor}}; font-weight: bold; background: ${{actionColor}}18; padding: 3px 8px; border-radius: 6px; font-size: 11px; white-space: nowrap;">${{actionLabel}}</span></td>
+                    <td style="font-size: 12px;"><strong style="color:#fff;">${{entryTimeMin}}</strong> <span style="font-size:10px; color:var(--text-muted);">(sig ${{sigHhmm || entryTimeMin}}) &bull; ${{entryDate}}</span></td>
+                    <td style="white-space: nowrap;"><span style="color: #10b981; font-weight: bold; background: rgba(16,185,129,0.12); padding: 3px 8px; border-radius: 6px; font-size: 11px;">🟢 BUY</span> ${{convBadge}}</td>
                     <td style="font-weight: bold; color: #fff;">${{sym}}</td>
                     <td style="font-weight: 600;">${{p !== null ? '₹' + p.toFixed(2) : '—'}}</td>
-                    <td style="color: #10b981; font-weight: 600;">${{tgtPx !== null ? '₹' + tgtPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(${{tpPct}}%)</span></td>
-                    <td style="color: #ef4444; font-weight: 600;">${{slPx !== null ? '₹' + slPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(${{slPct}}%)</span></td>
+                    <td style="color: #ef4444; font-weight: 600;">${{slPx !== null ? '₹' + slPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(-${{slPct}}%)</span></td>
                     <td>${{latPx !== null ? '₹' + latPx.toFixed(2) : '—'}}</td>
                     <td><span style="color: ${{stColor}}; font-weight: bold; background: ${{stColor}}18; padding: 2px 8px; border-radius: 12px; font-size: 11px;">${{stLabel}}</span></td>
                     <td style="font-weight: bold; color: ${{retColor}};">${{retStr}}</td>
                     <td style="font-size: 11px; color: var(--text-muted);">${{mfeMaeStr}}</td>
-                    <td style="font-weight: bold; color: ${{dcColor}};">${{dcStr}}</td>
-                    <td style="font-weight: bold; color: ${{h45Color}};">${{h45Str}}</td>
-                    <td style="font-weight: bold; color: ${{vrColor}};">${{vrStr}}</td>
+                    <td style="font-size: 11px; color: #cbd5e1;">${{atrGapStr}}</td>
+                    <td style="font-weight: bold; color: #60a5fa;">${{brStr}}</td>
+                    <td style="font-weight: bold; color: ${{vpColor}};">${{vpStr}}</td>
+                    <td style="font-size: 11px; color: #cbd5e1;">${{oiStr}} / ${{pcrStr}}</td>
                 </tr>`;
             }}
             return htmlOut;
@@ -5476,7 +5190,7 @@ def generate_dashboard(symbols):
             const dateFilter = document.getElementById('inp-edge-date').value || 'ALL';
             localStorage.setItem('edge_filter_date', dateFilter);
 
-            const sideFilter = document.getElementById('inp-edge-side').value || 'ALL';
+            const convFilter = document.getElementById('inp-edge-side').value || 'ALL';
             const statusFilter = document.getElementById('inp-edge-status').value || 'ALL';
             const symFilter = (document.getElementById('inp-edge-symbol').value || '').trim().toUpperCase();
             const sortBy = document.getElementById('inp-edge-sort').value || 'time_desc';
@@ -5485,23 +5199,23 @@ def generate_dashboard(symbols):
             let commonFiltered = edgeScannerRows.filter(r => {{
                 const ts = r[0] || '';
                 const sym = r[1] || '';
-                const side = r[3];
+                const conv = r[5] || '';
                 const simState = r[9];
 
                 if (dateFilter !== 'ALL' && ts.slice(0, 10) !== dateFilter) return false;
-                if (sideFilter !== 'ALL' && side !== sideFilter) return false;
+                if (convFilter === 'HIGH CONVICTION' && conv !== 'HIGH CONVICTION') return false;
+                if (convFilter === 'STANDARD' && conv === 'HIGH CONVICTION') return false;
                 if (statusFilter !== 'ALL' && simState !== statusFilter) return false;
                 if (symFilter && !sym.toUpperCase().includes(symFilter)) return false;
                 return true;
             }});
 
             if (dedup) {{
-                // Chronological earliest ticket per (date, symbol, setupCode)
                 commonFiltered.sort((a, b) => a[0].localeCompare(b[0]));
                 const seen = new Set();
                 const deduped = [];
                 for (const r of commonFiltered) {{
-                    const key = r[0].slice(0, 10) + '|' + r[1] + '|' + r[2];
+                    const key = r[0].slice(0, 10) + '|' + r[1];
                     if (!seen.has(key)) {{
                         seen.add(key);
                         deduped.push(r);
@@ -5510,24 +5224,22 @@ def generate_dashboard(symbols):
                 commonFiltered = deduped;
             }}
 
-            // Sort across all filtered rows
             commonFiltered.sort((a, b) => {{
                 if (sortBy === 'time_asc') return a[0].localeCompare(b[0]);
                 if (sortBy === 'ret_desc') return (b[8] ?? -999) - (a[8] ?? -999);
-                if (sortBy === 'vr_desc') return (b[16] ?? -999) - (a[16] ?? -999);
+                if (sortBy === 'vr_desc') return (b[15] ?? -999) - (a[15] ?? -999);
                 if (sortBy === 'mfe_desc') return (b[11] ?? -999) - (a[11] ?? -999);
                 return b[0].localeCompare(a[0]);
             }});
 
-            // Update combined top KPIs
             const tot = computeEdgeStats(commonFiltered);
             document.getElementById('edge-kpi-count').textContent = tot.total;
-            document.getElementById('edge-kpi-syms').textContent = `${{tot.buyCount}} BUY | ${{tot.sellCount}} SELL`;
+            document.getElementById('edge-kpi-syms').textContent = `${{tot.highConvCount}} High Conv | ${{tot.stdCount}} Std`;
             document.getElementById('edge-kpi-active').textContent = `${{tot.activeCount}} Active`;
 
             if (tot.winPct !== null) {{
                 document.getElementById('edge-kpi-win').textContent = tot.winPct.toFixed(1) + '%';
-                document.getElementById('edge-kpi-win-sub').textContent = `TP: ${{tot.tpCount}} | Exit: ${{tot.exitCount}} | SL: ${{tot.slCount}}`;
+                document.getElementById('edge-kpi-win-sub').textContent = `EOD: ${{tot.eodCount}} | SL: ${{tot.slCount}}`;
                 document.getElementById('edge-kpi-pf').textContent = tot.pf.toFixed(2);
                 document.getElementById('edge-kpi-pf').style.color = tot.pf >= 1.5 ? '#10b981' : tot.pf >= 1.0 ? '#fbbf24' : '#ef4444';
                 document.getElementById('edge-kpi-pf-sub').textContent = `+${{tot.grossWin.toFixed(1)}}% / -${{tot.grossLoss.toFixed(1)}}%`;
@@ -5536,7 +5248,7 @@ def generate_dashboard(symbols):
                 document.getElementById('edge-kpi-avg').textContent = `Avg: ${{(tot.avgRet >= 0 ? '+' : '') + tot.avgRet.toFixed(3)}}% / trade`;
             }} else {{
                 document.getElementById('edge-kpi-win').textContent = '—';
-                document.getElementById('edge-kpi-win-sub').textContent = 'TP: 0 | SL: 0';
+                document.getElementById('edge-kpi-win-sub').textContent = 'EOD: 0 | SL: 0';
                 document.getElementById('edge-kpi-pf').textContent = '—';
                 document.getElementById('edge-kpi-pf-sub').textContent = 'Gross Win / Gross Loss';
                 document.getElementById('edge-kpi-net').textContent = '—';
@@ -5549,58 +5261,52 @@ def generate_dashboard(symbols):
                 document.getElementById('edge-kpi-mfemae').textContent = 'MFE: — | MAE: —';
             }}
 
-            // Render all 4 approaches vertically
-            let sectionsHtml = '';
-            for (const app of EDGE_APPROACHES) {{
-                const appRows = commonFiltered.filter(r => r[2] === app.code);
-                const st = computeEdgeStats(appRows);
-                const pfBadge = st.pf !== null ? `PF ${{st.pf.toFixed(2)}}` : 'PF —';
-                const pfColor = st.pf === null ? '#9ca3af' : st.pf >= 1.5 ? '#10b981' : st.pf >= 1.0 ? '#fbbf24' : '#ef4444';
-                const winBadge = st.winPct !== null ? `Win ${{st.winPct.toFixed(1)}}%` : 'Win —';
-                const netBadge = st.winPct !== null ? `${{st.netRet >= 0 ? '+' : ''}}${{st.netRet.toFixed(1)}}%` : '—';
-                const netColor = st.winPct === null ? '#9ca3af' : st.netRet >= 0 ? '#10b981' : '#ef4444';
-                const countCap = appRows.length > 250 ? `Showing top 250 of ${{appRows.length}}` : `${{appRows.length}} tickets`;
+            const app = EDGE_APPROACHES[0];
+            const pfBadge = tot.pf !== null ? `PF ${{tot.pf.toFixed(2)}}` : 'PF —';
+            const pfColor = tot.pf === null ? '#9ca3af' : tot.pf >= 1.5 ? '#10b981' : tot.pf >= 1.0 ? '#fbbf24' : '#ef4444';
+            const winBadge = tot.winPct !== null ? `Win ${{tot.winPct.toFixed(1)}}%` : 'Win —';
+            const netBadge = tot.winPct !== null ? `${{tot.netRet >= 0 ? '+' : ''}}${{tot.netRet.toFixed(1)}}%` : '—';
+            const netColor = tot.winPct === null ? '#9ca3af' : tot.netRet >= 0 ? '#10b981' : '#ef4444';
+            const countCap = commonFiltered.length > 300 ? `Showing top 300 of ${{commonFiltered.length}}` : `${{commonFiltered.length}} trades`;
 
-                sectionsHtml += `
+            container.innerHTML = `
                 <div class="card" style="margin-bottom: 0; border-left: 4px solid ${{app.accent}};">
                     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px;">
                         <div>
                             <h2 style="margin-bottom: 4px; font-size: 17px;">${{app.title}}</h2>
-                            <div style="font-size: 12px; color: var(--text-muted);">${{app.rule}} &bull; <strong style="color:#cbd5e1;">${{countCap}}</strong> (${{st.activeCount}} Active)</div>
+                            <div style="font-size: 12px; color: var(--text-muted);">${{app.rule}} &bull; <strong style="color:#cbd5e1;">${{countCap}}</strong> (${{tot.activeCount}} Active)</div>
                         </div>
                         <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; font-weight: bold;">
-                            <span style="background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); padding: 4px 10px; border-radius: 6px; color: #fff;">${{winBadge}} (TP ${{st.tpCount}} / Exit ${{st.exitCount}} / SL ${{st.slCount}})</span>
+                            <span style="background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); padding: 4px 10px; border-radius: 6px; color: #fff;">${{winBadge}} (EOD ${{tot.eodCount}} / SL ${{tot.slCount}})</span>
                             <span style="background: ${{pfColor}}18; border: 1px solid ${{pfColor}}40; padding: 4px 10px; border-radius: 6px; color: ${{pfColor}};">${{pfBadge}}</span>
                             <span style="background: ${{netColor}}18; border: 1px solid ${{netColor}}40; padding: 4px 10px; border-radius: 6px; color: ${{netColor}};">Net: ${{netBadge}}</span>
                         </div>
                     </div>
-                    <div class="table-wrap" style="max-height: 360px;">
+                    <div class="table-wrap" style="max-height: 560px;">
                         <table>
                             <thead>
                                 <tr>
-                                    <th>Signal Entry Time</th>
-                                    <th>Action &amp; Entry Time</th>
+                                    <th>Entry Time (Sig)</th>
+                                    <th>Action &amp; Conviction</th>
                                     <th>Symbol</th>
                                     <th>Entry ₹</th>
-                                    <th>Target ₹</th>
-                                    <th>Stop Loss ₹</th>
+                                    <th>Hard SL ₹</th>
                                     <th>Live / Exit ₹</th>
-                                    <th>Exit Signal &amp; Time</th>
-                                    <th>Trade P&amp;L</th>
+                                    <th>Status &amp; Time</th>
+                                    <th>Net P&amp;L %</th>
                                     <th>Peak / DD</th>
-                                    <th>Day %</th>
-                                    <th>45m Hist</th>
-                                    <th>Vol %</th>
+                                    <th>ATR% / Gap%</th>
+                                    <th>Breadth %</th>
+                                    <th>Vol Pace</th>
+                                    <th>OI% / PCR</th>
                                 </tr>
                             </thead>
                             <tbody>
-                                ${{buildEdgeRowsHtml(appRows)}}
+                                ${{buildEdgeRowsHtml(commonFiltered)}}
                             </tbody>
                         </table>
                     </div>
                 </div>`;
-            }}
-            container.innerHTML = sectionsHtml;
         }}
 
         function initEdgeScanner() {{
