@@ -1482,8 +1482,11 @@ def generate_dashboard(symbols):
                  AND (
                      (a.day_change < 0 AND a.macd_hist_45 > 0)
                      OR (a.day_change > 1.0 AND a.macd_hist_45 < 0)
-                     OR (a.day_change > 1.0 AND a.macd_hist_45 > 0 AND a.futures_oi_change_pct >= 2.0 AND a.rsi_day > 60)
+                     OR (a.day_change > 1.0 AND a.macd_hist_45 > 0 AND a.futures_oi_change_pct >= 2.0 AND a.rsi_day > 55)
+                     OR (a.day_change > 0.5 AND a.macd_hist_45 > 0 AND a.futures_oi_change_pct <= -1.0 AND a.rsi_day > 60)
+                     OR (a.day_change >= 0 AND a.day_change <= 1.0 AND a.macd_hist_45 > 0 AND a.macd_hist_day > 0 AND a.rsi_day > 60)
                      OR (substr(a.timestamp, 12, 5) <= '13:30' AND a.average_volume > 0 AND (a.volume / a.average_volume) * 100.0 > 150.0)
+                     OR (a.day_change > 0.5 AND a.macd_hist_45 > 0 AND a.rsi_day > 55 AND a.average_volume > 0 AND ((a.volume / a.average_volume) * 100.0) / MAX(0.05, MIN(1.0, ((CAST(substr(a.timestamp,12,2) AS REAL) * 60.0 + CAST(substr(a.timestamp,15,2) AS REAL)) - 555.0) / 375.0)) > 250.0)
                  ))
                 OR (a.alert_type = 'BEARISH_CROSSOVER' AND a.day_change < 0 AND a.macd_hist_45 > 0)
             )
@@ -1544,6 +1547,15 @@ def generate_dashboard(symbols):
             hhmm_str = e_ts[11:16] if e_ts and len(e_ts) >= 16 else ""
             clean_sym = e_sym.replace("NSE:", "") if e_sym else ""
 
+            vol_pace = None
+            if e_vr is not None and len(hhmm_str) == 5:
+                try:
+                    mins_open = (int(hhmm_str[:2]) * 60 + int(hhmm_str[3:5])) - 555
+                    day_frac = max(0.05, min(1.0, mins_open / 375.0))
+                    vol_pace = e_vr / day_frac
+                except Exception:
+                    vol_pace = None
+
             matched_setups = []
             if e_at in edge_bull_types and e_dc is not None and e_h45 is not None and e_dc < 0 and e_h45 > 0:
                 if e_hd is not None and e_hd > 0:
@@ -1561,9 +1573,33 @@ def generate_dashboard(symbols):
                 and e_dc is not None and e_dc > 1.0
                 and e_h45 is not None and e_h45 > 0
                 and e_oi is not None and e_oi >= 2.0
-                and e_rd is not None and e_rd > 60.0
+                and e_rd is not None and e_rd > 55.0
             ):
                 matched_setups.append(("BUY_GAP_LONG_BUILDUP", "BUY", 1.5, 0.75))
+            if (
+                e_at in edge_bull_types
+                and vol_pace is not None and vol_pace > 250.0
+                and e_dc is not None and e_dc > 0.5
+                and e_h45 is not None and e_h45 > 0
+                and e_rd is not None and e_rd > 55.0
+            ):
+                matched_setups.append(("BUY_VOL_PACE", "BUY", 1.5, 0.75))
+            if (
+                e_at in edge_bull_types
+                and e_dc is not None and e_dc > 0.5
+                and e_h45 is not None and e_h45 > 0
+                and e_oi is not None and e_oi <= -1.0
+                and e_rd is not None and e_rd > 60.0
+            ):
+                matched_setups.append(("BUY_SHORT_COVER", "BUY", 1.5, 0.75))
+            if (
+                e_at in edge_bull_types
+                and e_dc is not None and 0.0 <= e_dc <= 1.0
+                and e_h45 is not None and e_h45 > 0
+                and e_hd is not None and e_hd > 0
+                and e_rd is not None and e_rd > 60.0
+            ):
+                matched_setups.append(("BUY_QUIET_GREEN_COIL", "BUY", 1.5, 0.75))
 
             for setup_code, side, tp_pct, sl_pct in matched_setups:
                 lat_px, sim_ret, sim_state, hit_time, mfe, mae = sim_intraday_trade(
@@ -3280,7 +3316,7 @@ def generate_dashboard(symbols):
                     <div>
                         <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Live BUY / SELL Trade Desk</h2>
                         <div style="font-size: 12px; color: var(--text-muted);">
-                            All 5 profitable BUY &amp; SELL approaches are shown vertically below with exact Entry, Target, Stop-Loss, Exit Signal, and live 30s status. Filters below apply across all 5 sections.
+                            All 8 profitable BUY &amp; SELL approaches are shown vertically below with exact Entry, Target, Stop-Loss, Exit Signal, and live 30s status. Filters below apply across all sections.
                         </div>
                     </div>
                     <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
@@ -3567,9 +3603,6 @@ def generate_dashboard(symbols):
                 arrow.style.transform = 'rotate(0deg)';
             }}
         }}
-        
-        const savedTab = localStorage.getItem('activeTab') || 'dashboard';
-        switchTab(savedTab);
         
         async function updateDashboardSeamlessly() {{
             try {{
@@ -5130,9 +5163,27 @@ def generate_dashboard(symbols):
             }},
             {{
                 code: 'BUY_GAP_LONG_BUILDUP',
-                title: '🚀 Approach 5: BUY — Gap & Go Long Buildup (PRESTIGE / MCX Pattern)',
-                rule: 'Bullish Alert + Day Chg > +1.0% + 45m Hist > 0 + Fut OI Δ >= +2.0% + Daily RSI > 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                title: '🚀 Approach 5: BUY — Gap & Go Long Buildup (PRESTIGE / MCX / INFY)',
+                rule: 'Bullish Alert + Day Chg > +1.0% + 45m Hist > 0 + Fut OI Δ >= +2.0% + Daily RSI > 55 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
                 accent: '#a78bfa'
+            }},
+            {{
+                code: 'BUY_VOL_PACE',
+                title: '🔥 Approach 6: BUY — Morning Volume-Pace Breakout (BSE / WIPRO / INFY)',
+                rule: 'Bullish Alert + Time-Adjusted Vol Pace > 250% + Day Chg > +0.5% + 45m Hist > 0 + Daily RSI > 55 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                accent: '#f97316'
+            }},
+            {{
+                code: 'BUY_SHORT_COVER',
+                title: '🧲 Approach 7: BUY — Short-Covering Squeeze in Uptrend (KFINTECH / ANGELONE / HDFCBANK)',
+                rule: 'Bullish Alert + Day Chg > +0.5% + 45m Hist > 0 + Fut OI Δ <= -1.0% + Daily RSI > 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                accent: '#06b6d4'
+            }},
+            {{
+                code: 'BUY_QUIET_GREEN_COIL',
+                title: '💎 Approach 8: BUY — Quiet Green Uptrend Coil (GODREJPROP / NAVINFLUOR)',
+                rule: 'Bullish Alert + Day Chg 0% to +1.0% + 45m Hist > 0 + Daily Hist > 0 + Daily RSI > 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                accent: '#ec4899'
             }}
         ];
 
@@ -5528,11 +5579,15 @@ def generate_dashboard(symbols):
 
         loadConfig();
         fetchSystemConfigAndInit();
-        setTimeout(restoreFilters, 100);
-        setTimeout(reapplySorting, 150);
-        setTimeout(renderFocusAlerts, 160);
-        setTimeout(applyBuildupFilters, 180);
-        setTimeout(initEdgeScanner, 190);
+        setTimeout(() => {{
+            restoreFilters();
+            reapplySorting();
+            renderFocusAlerts();
+            applyBuildupFilters();
+            initEdgeScanner();
+            const savedTab = localStorage.getItem('activeTab') || 'dashboard';
+            switchTab(savedTab);
+        }}, 0);
     </script>
     <div id="raw-alerts-json" style="display:none;">{alerts_json_str}</div>
     <div id="edge-alerts-json" style="display:none;">{edge_alerts_json_str}</div>
