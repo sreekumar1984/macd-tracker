@@ -3145,7 +3145,7 @@ def generate_dashboard(symbols):
                     <div>
                         <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Final Approach: HighBeta ORB15 (60d Validated)</h2>
                         <div style="font-size: 12px; color: var(--text-muted);">
-                            60d Proven Engine (ALL 219 F&amp;O Stocks): Daily ATR% &ge; 2.75% + 09:30–10:30 ORB15 Break (Close Pos &ge; 60%) + Above VWAP + 15m/45m Momentum + Vol Pace &ge; 135% + Market Breadth &ge; 58% (PCR &lt; 0.55 skipped). Hard SL -1.5% | Hold to 15:15 EOD.
+                            60d Proven Engine (ALL 219 F&amp;O Stocks | 55.0% WR | PF 2.01): Daily ATR% &ge; 2.75% + Prior 3d Chg &le; +4.0% + 09:30–10:30 ORB15 Break (Close Pos &ge; 60%) + Above VWAP + 15m/45m Momentum + Vol Pace &ge; 135% + Market Breadth &ge; 58% (PCR &lt; 0.55 skipped). Hard SL -1.5% | Hold to 15:15 EOD.
                         </div>
                     </div>
                     <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
@@ -3363,7 +3363,7 @@ def generate_dashboard(symbols):
                                 <th>Status &amp; Time</th>
                                 <th>Net P&amp;L %</th>
                                 <th>Peak / DD</th>
-                                <th>ATR% / Gap%</th>
+                                <th>ATR / Gap / 3d%</th>
                                 <th>Breadth %</th>
                                 <th>09:15 Vol Pace</th>
                                 <th>OI% / PCR</th>
@@ -5135,7 +5135,7 @@ def generate_dashboard(symbols):
             {{
                 code: 'HIGHBETA_ORB15',
                 title: '🏆 FINAL APPROACH: BUY — HighBeta ORB15 + Broad-Market Breadth + OI/PCR',
-                rule: 'ATR% &ge; 2.75% + Gap [-1.2%, +2.0%] + 15m Close &gt; 09:15 High &amp; VWAP (09:30–10:30, Pos &ge; 60%) + 15m Hist% &gt; 0.03 + 45m Rising + Cum Vol Pace &ge; 135% + Breadth &ge; 58% (Skip PCR &lt; 0.55) &bull; Hard SL -1.5% | Hold to 15:15 EOD',
+                rule: 'ATR% &ge; 2.75% + Prior 3d Chg &le; +4.0% + Gap [-1.2%, +2.0%] + 15m Close &gt; 09:15 High &amp; VWAP (09:30–10:30, Pos &ge; 60%) + 15m Hist% &gt; 0.03 + 45m Rising + Cum Vol Pace &ge; 135% + Breadth &ge; 58% (Skip PCR &lt; 0.55) &bull; Hard SL -1.5% | Hold to 15:15 EOD',
                 accent: '#10b981'
             }}
         ];
@@ -5307,7 +5307,7 @@ def generate_dashboard(symbols):
             const displayRows = rows.slice(0, 300);
             let htmlOut = '';
             for (const r of displayRows) {{
-                const [ts, sym, setupCode, side, p, convTag, slPct, latPx, simRet, simState, hitTime, mfe, mae, atrPct, breadthPct, volPace, oiPct, pcr, gapPct, sigHhmm] = r;
+                const [ts, sym, setupCode, side, p, convTag, slPct, latPx, simRet, simState, hitTime, mfe, mae, atrPct, breadthPct, volPace, oiPct, pcr, gapPct, sigHhmm, ret3Pct] = r;
                 const entryDate = (ts || '').slice(0, 10);
                 const entryTimeMin = (ts || '').slice(11, 16);
                 const isHighlightConv = (convTag === 'HIGH CONVICTION' || convTag === 'ABSORB + SNIPER');
@@ -5338,7 +5338,9 @@ def generate_dashboard(symbols):
                 const retStr = simRet !== null && simRet !== undefined ? `${{simRet > 0 ? '+' : ''}}${{simRet.toFixed(2)}}%` : '—';
                 const retColor = simRet === null || simRet === undefined ? 'var(--text-muted)' : simRet > 0 ? '#10b981' : simRet < 0 ? '#ef4444' : '#cbd5e1';
                 const mfeMaeStr = (mfe !== null && mae !== null) ? `+${{mfe.toFixed(1)}}% / ${{mae.toFixed(1)}}%` : '—';
-                const atrGapStr = (atrPct !== null ? `${{atrPct.toFixed(2)}}%` : '—') + ' / ' + (gapPct !== null ? `${{gapPct >= 0 ? '+' : ''}}${{gapPct.toFixed(2)}}%` : '—');
+                const atrGapStr = (atrPct !== null ? `${{atrPct.toFixed(2)}}%` : '—')
+                    + ' / ' + (gapPct !== null ? `${{gapPct >= 0 ? '+' : ''}}${{gapPct.toFixed(2)}}%` : '—')
+                    + ' / ' + (ret3Pct !== null && ret3Pct !== undefined ? `${{ret3Pct >= 0 ? '+' : ''}}${{ret3Pct.toFixed(1)}}%` : '—');
                 const brStr = breadthPct !== null ? `${{breadthPct.toFixed(1)}}%` : '—';
                 const vpStr = volPace !== null ? `${{volPace.toFixed(0)}}%` : '—';
                 const vpColor = volPace >= 200 ? '#fbbf24' : '#10b981';
@@ -5478,7 +5480,7 @@ def generate_dashboard(symbols):
                                     <th>Status &amp; Time</th>
                                     <th>Net P&amp;L %</th>
                                     <th>Peak / DD</th>
-                                    <th>ATR% / Gap%</th>
+                                    <th>ATR / Gap / 3d%</th>
                                     <th>Breadth %</th>
                                     <th>Vol Pace</th>
                                     <th>OI% / PCR</th>

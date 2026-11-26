@@ -9,8 +9,8 @@ Dual-Clock Quantitative Edge Engine (219-Stock 60d Validated):
    - 09:15 ClosePos >= 0.75 + Cum Vol Pace >= 200% + Gap [-1.0%, +1.5%] + Breadth >= 55%
    - 60d Validated (ALL 219 F&O): 31 trades | 64.5% WR | PF 3.61 | +34.2% net
 3. HighBeta_ORB15 (09:30-10:30 window -> enters t+1 Open):
-   - ATR>=2.75% + Close > 09:15 High & VWAP + ClosePos >= 0.60 + 15m/45m Momentum + VolPace>=135% + Breadth>=58%
-   - 60d Validated (ALL 219 F&O): 372 trades | 52.7% WR | PF 1.79 | +152.9% net
+   - ATR>=2.75% + Prior 3d Chg<=+4.0% + Close > 09:15 High & VWAP + ClosePos >= 0.60 + 15m/45m Momentum + VolPace>=135% + Breadth>=58%
+   - 60d Validated (ALL 219 F&O): 313 trades | 55.0% WR | PF 2.01 | +156.3% net
 """
 
 import os
@@ -26,6 +26,7 @@ SL_PCT = 1.5
 
 # HighBeta_ORB15 constants
 MIN_ATR_PCT = 2.75
+MAX_PRIOR_RET_3D = 4.0
 MIN_BREADTH_PCT = 58.0
 MIN_VOL_PACE = 135.0
 MIN_H15_PCT = 0.03
@@ -321,6 +322,7 @@ def _simulate_ticket(row, setup_code, conviction, d, day_slices, oi_pcr_map, lat
         round(float(pcr), 2) if pcr is not None else None,
         round(float(row.gap_pct), 2),
         sig_hhmm,
+        round(float(row.prev_ret_3d), 2) if pd.notna(row.prev_ret_3d) else None,
     ]
 
 
@@ -455,7 +457,7 @@ def compute_dashboard_edge_payload(watchlist, conn, force_refresh: bool = False)
 
         # Shift daily context strictly by 1 day for bar-level causal backtest/live evaluation
         prev_df = pd.DataFrame({"d_str": d1d["d_str"]})
-        for col in ["atr_pct", "near_h20", "abs_cnt_5d", "vol_dry", "nr4", "tight_coil", "above_ema20_50"]:
+        for col in ["atr_pct", "near_h20", "abs_cnt_5d", "vol_dry", "nr4", "tight_coil", "above_ema20_50", "ret_3d"]:
             prev_df[f"prev_{col}"] = d1d[col].shift(1)
         prev_df = prev_df.set_index("d_str")
         d15 = d15.join(prev_df, on="date")
@@ -505,7 +507,7 @@ def compute_dashboard_edge_payload(watchlist, conn, force_refresh: bool = False)
             "open_bar_high", "prev_High_15m", "vwap", "vwap_dist", "h15", "h45_slope",
             "cum_vol_pace", "prev_atr_pct", "gap_pct", "bar_pos",
             "prev_near_h20", "prev_abs_cnt_5d", "prev_vol_dry", "prev_nr4",
-            "prev_tight_coil", "prev_above_ema20_50"
+            "prev_tight_coil", "prev_above_ema20_50", "prev_ret_3d"
         ]])
 
     if not per_sym_bars:
@@ -521,6 +523,7 @@ def compute_dashboard_edge_payload(watchlist, conn, force_refresh: bool = False)
     # 1. HighBeta_ORB15 signals
     orb_mask = (
         (bars_all["prev_atr_pct"] >= MIN_ATR_PCT) &
+        (bars_all["prev_ret_3d"] <= MAX_PRIOR_RET_3D) &
         (bars_all["bar_idx"].between(1, MAX_SIGNAL_BAR)) &
         (bars_all["Close"] > bars_all["open_bar_high"]) &
         (bars_all["close_prev1"] <= bars_all["open_bar_high"]) &
