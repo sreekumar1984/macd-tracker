@@ -1467,7 +1467,9 @@ def generate_dashboard(symbols):
         cursor.execute("""
             SELECT
                 a.timestamp, a.symbol, a.alert_type, a.price, a.day_change,
-                a.macd_hist_45, a.macd_hist_day, a.volume, a.average_volume, r.eod_price, r.pct_change, r.status
+                a.macd_hist_45, a.macd_hist_day, a.volume, a.average_volume,
+                a.futures_oi_change_pct, a.rsi_day,
+                r.eod_price, r.pct_change, r.status
             FROM alerts_triggered a
             LEFT JOIN (
                 SELECT symbol, alert_timestamp, alert_type,
@@ -1480,6 +1482,7 @@ def generate_dashboard(symbols):
                  AND (
                      (a.day_change < 0 AND a.macd_hist_45 > 0)
                      OR (a.day_change > 1.0 AND a.macd_hist_45 < 0)
+                     OR (a.day_change > 1.0 AND a.macd_hist_45 > 0 AND a.futures_oi_change_pct >= 2.0 AND a.rsi_day > 60)
                      OR (substr(a.timestamp, 12, 5) <= '13:30' AND a.average_volume > 0 AND (a.volume / a.average_volume) * 100.0 > 150.0)
                  ))
                 OR (a.alert_type = 'BEARISH_CROSSOVER' AND a.day_change < 0 AND a.macd_hist_45 > 0)
@@ -1535,7 +1538,7 @@ def generate_dashboard(symbols):
             return round(exit_px, 2), round(hit_ret, 2), hit_state, hit_time, round(mfe, 2), round(mae, 2)
 
         for erow in cursor.fetchall():
-            e_ts, e_sym, e_at, e_p, e_dc, e_h45, e_hd, e_vol, e_avgv, e_ep, e_ret, e_st = erow
+            e_ts, e_sym, e_at, e_p, e_dc, e_h45, e_hd, e_vol, e_avgv, e_oi, e_rd, e_ep, e_ret, e_st = erow
             e_vr = round((e_vol / e_avgv) * 100.0, 1) if (e_vol is not None and e_avgv and e_avgv > 0) else None
             dt_str = e_ts[:10] if e_ts else ""
             hhmm_str = e_ts[11:16] if e_ts and len(e_ts) >= 16 else ""
@@ -1553,6 +1556,14 @@ def generate_dashboard(symbols):
                 matched_setups.append(("SELL_FAKE_BOUNCE", "SELL", 1.2, 0.6))
             if e_at == "BEARISH_CROSSOVER" and e_dc is not None and e_h45 is not None and e_dc < 0 and e_h45 > 0:
                 matched_setups.append(("BUY_FLIP_BEARCROSS", "BUY", 1.2, 0.6))
+            if (
+                e_at in edge_bull_types
+                and e_dc is not None and e_dc > 1.0
+                and e_h45 is not None and e_h45 > 0
+                and e_oi is not None and e_oi >= 2.0
+                and e_rd is not None and e_rd > 60.0
+            ):
+                matched_setups.append(("BUY_GAP_LONG_BUILDUP", "BUY", 1.5, 0.75))
 
             for setup_code, side, tp_pct, sl_pct in matched_setups:
                 lat_px, sim_ret, sim_state, hit_time, mfe, mae = sim_intraday_trade(
@@ -3269,7 +3280,7 @@ def generate_dashboard(symbols):
                     <div>
                         <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Live BUY / SELL Trade Desk</h2>
                         <div style="font-size: 12px; color: var(--text-muted);">
-                            All 4 profitable BUY &amp; SELL approaches are shown vertically below with exact Entry, Target, Stop-Loss, and live 30s status. Filters below apply across all 4 sections.
+                            All 5 profitable BUY &amp; SELL approaches are shown vertically below with exact Entry, Target, Stop-Loss, Exit Signal, and live 30s status. Filters below apply across all 5 sections.
                         </div>
                     </div>
                     <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
@@ -5116,6 +5127,12 @@ def generate_dashboard(symbols):
                 title: '🔄 Approach 4: BUY — Bear-Trap Shakeout (Flip Bearish Crossover)',
                 rule: 'BEARISH_CROSSOVER + Day Chg < 0% + 45m Hist > 0 (Target +1.2% | SL -0.6% | Exit on 45m Hist < 0)',
                 accent: '#60a5fa'
+            }},
+            {{
+                code: 'BUY_GAP_LONG_BUILDUP',
+                title: '🚀 Approach 5: BUY — Gap & Go Long Buildup (PRESTIGE / MCX Pattern)',
+                rule: 'Bullish Alert + Day Chg > +1.0% + 45m Hist > 0 + Fut OI Δ >= +2.0% + Daily RSI > 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                accent: '#a78bfa'
             }}
         ];
 
