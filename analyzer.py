@@ -1444,7 +1444,7 @@ def generate_dashboard(symbols):
     except Exception as e:
         print(f"Error loading retrospectives: {e}")
              
-    # Fetch alerts + intraday bar-by-bar SL/TP path simulation across all dates for Edge Scanner tab
+    # Fetch alerts + intraday bar-by-bar SL/TP path simulation across all dates for Edge Scanner (4 vertical approaches)
     edge_alerts_data = []
     try:
         from bisect import bisect_right
@@ -1466,9 +1466,7 @@ def generate_dashboard(symbols):
         cursor.execute("""
             SELECT
                 a.timestamp, a.symbol, a.alert_type, a.price, a.day_change,
-                a.macd_line, a.macd_hist_45, a.macd_hist_day,
-                a.rsi, a.rsi_day, a.volume, a.average_volume, a.pcr, a.futures_oi_change_pct,
-                r.eod_price, r.pct_change, r.status
+                a.macd_hist_45, a.macd_hist_day, a.volume, a.average_volume, r.eod_price, r.pct_change, r.status
             FROM alerts_triggered a
             LEFT JOIN (
                 SELECT symbol, alert_timestamp, alert_type,
@@ -1520,62 +1518,53 @@ def generate_dashboard(symbols):
             return round(lat_px, 2), round(hit_ret, 2), hit_state, hit_time, round(mfe, 2), round(mae, 2)
 
         for erow in cursor.fetchall():
-            e_ts, e_sym, e_at, e_p, e_dc, e_m15, e_h45, e_hd, e_r15, e_rd, e_vol, e_avgv, e_pcr, e_oi, e_ep, e_ret, e_st = erow
+            e_ts, e_sym, e_at, e_p, e_dc, e_h45, e_hd, e_vol, e_avgv, e_ep, e_ret, e_st = erow
             e_vr = round((e_vol / e_avgv) * 100.0, 1) if (e_vol is not None and e_avgv and e_avgv > 0) else None
             dt_str = e_ts[:10] if e_ts else ""
             hhmm_str = e_ts[11:16] if e_ts and len(e_ts) >= 16 else ""
+            clean_sym = e_sym.replace("NSE:", "") if e_sym else ""
 
-            setup_code = ""
-            side = "BUY"
-            tp_pct = 1.5
-            sl_pct = 0.75
-
+            matched_setups = []
             if e_at in edge_bull_types and e_dc is not None and e_h45 is not None and e_dc < 0 and e_h45 > 0:
                 if e_hd is not None and e_hd > 0:
-                    setup_code, side, tp_pct, sl_pct = "BUY_DIP_45M_DAILY", "BUY", 2.0, 1.0
+                    matched_setups.append(("BUY_DIP_45M", "BUY", 2.0, 1.0))
                 else:
-                    setup_code, side, tp_pct, sl_pct = "BUY_DIP_45M", "BUY", 1.5, 0.75
-            elif e_at in edge_bull_types and hhmm_str <= "13:30" and e_vr is not None and e_vr > 150.0:
-                setup_code, side, tp_pct, sl_pct = "BUY_EARLY_VOL", "BUY", 1.0, 0.5
-            elif e_at in edge_bull_types and e_dc is not None and e_h45 is not None and e_dc > 1.0 and e_h45 < 0:
-                setup_code, side, tp_pct, sl_pct = "SELL_FAKE_BOUNCE", "SELL", 1.2, 0.6
-            elif e_at == "BEARISH_CROSSOVER" and e_dc is not None and e_h45 is not None and e_dc < 0 and e_h45 > 0:
-                setup_code, side, tp_pct, sl_pct = "BUY_FLIP_BEARCROSS", "BUY", 1.2, 0.6
+                    matched_setups.append(("BUY_DIP_45M", "BUY", 1.5, 0.75))
+            if e_at in edge_bull_types and hhmm_str <= "13:30" and e_vr is not None and e_vr > 150.0:
+                matched_setups.append(("BUY_EARLY_VOL", "BUY", 1.0, 0.5))
+            if e_at in edge_bull_types and e_dc is not None and e_h45 is not None and e_dc > 1.0 and e_h45 < 0:
+                matched_setups.append(("SELL_FAKE_BOUNCE", "SELL", 1.2, 0.6))
+            if e_at == "BEARISH_CROSSOVER" and e_dc is not None and e_h45 is not None and e_dc < 0 and e_h45 > 0:
+                matched_setups.append(("BUY_FLIP_BEARCROSS", "BUY", 1.2, 0.6))
 
-            lat_px, sim_ret, sim_state, hit_time, mfe, mae = sim_intraday_trade(
-                dt_str, e_sym, e_ts, e_p, side, tp_pct, sl_pct, (e_st is not None)
-            )
-            if lat_px is None and e_ep is not None:
-                lat_px = round(e_ep, 2)
-            if sim_ret is None and e_ret is not None:
-                sim_ret = round(e_ret, 2)
+            for setup_code, side, tp_pct, sl_pct in matched_setups:
+                lat_px, sim_ret, sim_state, hit_time, mfe, mae = sim_intraday_trade(
+                    dt_str, e_sym, e_ts, e_p, side, tp_pct, sl_pct, (e_st is not None)
+                )
+                if lat_px is None and e_ep is not None:
+                    lat_px = round(e_ep, 2)
+                if sim_ret is None and e_ret is not None:
+                    sim_ret = round(e_ret, 2)
 
-            edge_alerts_data.append([
-                e_ts,
-                e_sym.replace("NSE:", "") if e_sym else "",
-                e_at,
-                round(e_p, 2) if e_p is not None else None,
-                round(e_dc, 3) if e_dc is not None else None,
-                round(e_m15, 3) if e_m15 is not None else None,
-                round(e_h45, 3) if e_h45 is not None else None,
-                round(e_hd, 3) if e_hd is not None else None,
-                round(e_r15, 1) if e_r15 is not None else None,
-                round(e_rd, 1) if e_rd is not None else None,
-                e_vr,
-                round(e_pcr, 2) if e_pcr is not None else None,
-                round(e_oi, 2) if e_oi is not None else None,
-                lat_px,
-                sim_ret,
-                sim_state,
-                hit_time,
-                setup_code,
-                side,
-                tp_pct,
-                sl_pct,
-                mfe,
-                mae,
-                e_st
-            ])
+                edge_alerts_data.append([
+                    e_ts,
+                    clean_sym,
+                    setup_code,
+                    side,
+                    round(e_p, 2) if e_p is not None else None,
+                    tp_pct,
+                    sl_pct,
+                    lat_px,
+                    sim_ret,
+                    sim_state,
+                    hit_time,
+                    mfe,
+                    mae,
+                    round(e_dc, 2) if e_dc is not None else None,
+                    round(e_h45, 2) if e_h45 is not None else None,
+                    round(e_hd, 2) if e_hd is not None else None,
+                    e_vr
+                ])
     except Exception as e_edge:
         print(f"Error loading edge scanner alerts: {e_edge}")
     edge_alerts_json_str = json.dumps(edge_alerts_data, separators=(',', ':'))
@@ -3225,23 +3214,23 @@ def generate_dashboard(symbols):
         </div>
     </div>
 
-    <!-- Tab: Edge Scanner (Live BUY / SELL Trade Desk) -->
+    <!-- Tab: Edge Scanner (Live BUY / SELL Trade Desk — All 4 Approaches Stacked Vertically) -->
     <div id="tab-edge" class="tab-content">
         <div class="container">
-            <!-- Live KPI Summary Row -->
+            <!-- Combined KPI Summary Row -->
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 16px; margin-bottom: 20px;">
                 <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
-                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Trade Tickets</span>
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">All Approaches Tickets</span>
                     <div id="edge-kpi-count" style="font-size: 22px; font-weight: 800; color: #fff; font-family: 'Outfit', sans-serif; margin-top: 4px;">0</div>
                     <div id="edge-kpi-syms" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">0 BUY | 0 SELL</div>
                 </div>
                 <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
-                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Intraday Win Rate (2:1 R:R)</span>
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Combined Win Rate</span>
                     <div id="edge-kpi-win" style="font-size: 22px; font-weight: 800; color: #10b981; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
                     <div id="edge-kpi-win-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">TP: 0 | SL: 0</div>
                 </div>
                 <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
-                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Profit Factor</span>
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Combined Profit Factor</span>
                     <div id="edge-kpi-pf" style="font-size: 22px; font-weight: 800; color: #60a5fa; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
                     <div id="edge-kpi-pf-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Gross Win / Gross Loss</div>
                 </div>
@@ -3257,34 +3246,20 @@ def generate_dashboard(symbols):
                 </div>
             </div>
 
-            <!-- Edge Filter Controls Card -->
+            <!-- Common Filters Card (Applies to All 4 Approaches Below) -->
             <div class="card" style="margin-bottom: 20px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
                     <div>
                         <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Live BUY / SELL Trade Desk</h2>
                         <div style="font-size: 12px; color: var(--text-muted);">
-                            Real-time BUY/SELL trade tickets with exact Entry, Target, Stop-Loss (2:1 R:R), and live bar-by-bar status across all 4 validated setups.
+                            All 4 profitable BUY &amp; SELL approaches are shown vertically below with exact Entry, Target, Stop-Loss, and live 30s status. Filters below apply across all 4 sections.
                         </div>
                     </div>
-                    <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Defaults</button>
+                    <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
                 </div>
 
-                <!-- Primary Row: Preset + Date Filter + Side + Status + Symbol + Sort -->
-                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 14px; align-items: end;">
-                    <div class="form-group" style="margin-bottom: 0; grid-column: span 2;">
-                        <label for="inp-edge-preset">🏆 Live Trade Setup</label>
-                        <select id="inp-edge-preset" onchange="applyEdgePreset()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
-                            <option value="ALL_4_SETUPS" selected>⚡ All 4 Proven BUY / SELL Setups (Live Trade Desk)</option>
-                            <option value="BUY_DIP_45M">🟢 BUY #1: Dip into 45M Uptrend (Day Chg &lt; 0% | 45m Hist &gt; 0) — PF 3.77</option>
-                            <option value="BUY_DIP_45M_DAILY">🟢 BUY #1+: Dip into 45M+Daily Uptrend (Day Chg &lt; 0% | 45m &gt; 0 | 1D &gt; 0) — PF 5.09</option>
-                            <option value="BUY_EARLY_VOL">⚡ BUY #2: Early Volume Breakout (Before 13:30 | Vol &gt; 150%) — PF 2.56</option>
-                            <option value="SELL_FAKE_BOUNCE">🔴 SELL #1: Fade Fake Green Rally (Day Chg &gt; +1% | 45m Hist &lt; 0) — PF 2.45</option>
-                            <option value="BUY_FLIP_BEARCROSS">🔄 BUY #3: Bear-Trap Shakeout (BEARISH_CROSSOVER + Dip + 45m &gt; 0) — PF 3.37</option>
-                            <option value="BULLISH_DRYUP">💧 Bullish Volume Dry-up (VDU | 45m Hist &gt; 0 | Daily RSI &gt; 55)</option>
-                            <option value="MACD15_VOL100">📊 MACD(15m) &gt; 15 &amp; Vol Ratio &gt; 100%</option>
-                            <option value="ALL_CUSTOM">🛠️ Custom / All Alerts</option>
-                        </select>
-                    </div>
+                <!-- Common Filter Row -->
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 12px; align-items: end;">
                     <div class="form-group" style="margin-bottom: 0;">
                         <label for="inp-edge-date">📅 Filter by Date</label>
                         <select id="inp-edge-date" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
@@ -3325,60 +3300,11 @@ def generate_dashboard(symbols):
                     </div>
                 </div>
 
-                <!-- Fine-Tune Thresholds Row -->
-                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); gap: 10px; margin-bottom: 12px;">
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-scope">🔔 Alert Scope</label>
-                        <select id="inp-edge-scope" onchange="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                            <option value="ALL" selected>All Alerts</option>
-                            <option value="BULLISH">Bullish Alerts</option>
-                            <option value="BEARISH_CROSSOVER">Bearish Crossover</option>
-                            <option value="VOLUME_DRYUP">Volume Dry-up</option>
-                        </select>
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-max-time">⏰ Max Time</label>
-                        <input type="text" id="inp-edge-max-time" placeholder="e.g. 13:30" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-min-dc">📉 Min Day %</label>
-                        <input type="number" id="inp-edge-min-dc" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-max-dc">📈 Max Day %</label>
-                        <input type="number" id="inp-edge-max-dc" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-min-h45">📊 Min 45m Hist</label>
-                        <input type="number" id="inp-edge-min-h45" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-max-h45">📉 Max 45m Hist</label>
-                        <input type="number" id="inp-edge-max-h45" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-min-hd">📅 Min Daily Hist</label>
-                        <input type="number" id="inp-edge-min-hd" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-min-rd">💪 Min Daily RSI</label>
-                        <input type="number" id="inp-edge-min-rd" step="1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-min-vr">💧 Min Vol %</label>
-                        <input type="number" id="inp-edge-min-vr" step="10" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-min-m15">⚡ Min 15m MACD</label>
-                        <input type="number" id="inp-edge-min-m15" step="1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
-                    </div>
-                </div>
-
                 <!-- Toggles Row -->
-                <div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: center; padding-top: 8px; border-top: 1px solid var(--border); font-size: 13px;">
+                <div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: center; padding-top: 10px; border-top: 1px solid var(--border); font-size: 13px;">
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; color: #e2e8f0;">
                         <input type="checkbox" id="inp-edge-dedup" checked onchange="renderEdgeScanner()" style="width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer;">
-                        First ticket per symbol, setup &amp; day (Trade-level deduped)
+                        First ticket per symbol &amp; day per approach (Trade-level deduped)
                     </label>
                     <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; color: #e2e8f0;">
                         <input type="checkbox" id="inp-edge-sound" checked onchange="localStorage.setItem('edge_sound_enabled', this.checked)" style="width: 16px; height: 16px; accent-color: #10b981; cursor: pointer;">
@@ -3387,37 +3313,9 @@ def generate_dashboard(symbols):
                 </div>
             </div>
 
-            <!-- Edge Results Table Card -->
-            <div class="card">
-                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                    <h2 style="margin-bottom: 0;">⚡ Actionable BUY / SELL Trade Tickets</h2>
-                    <span id="edge-table-subtitle" style="font-size: 12px; color: var(--text-muted);">Showing 0 tickets</span>
-                </div>
-                <div class="table-wrap" style="max-height: 600px;">
-                    <table id="edge-table">
-                        <thead>
-                            <tr>
-                                <th>Time</th>
-                                <th>Action</th>
-                                <th>Symbol</th>
-                                <th>Setup</th>
-                                <th>Entry ₹</th>
-                                <th>Target ₹</th>
-                                <th>Stop Loss ₹</th>
-                                <th>Live / Exit ₹</th>
-                                <th>Status</th>
-                                <th>Trade P&amp;L</th>
-                                <th>Peak / DD</th>
-                                <th>Day %</th>
-                                <th>45m Hist</th>
-                                <th>Vol %</th>
-                            </tr>
-                        </thead>
-                        <tbody id="edge-table-body">
-                            <!-- Populated dynamically via JS -->
-                        </tbody>
-                    </table>
-                </div>
+            <!-- Vertical Approaches Container (All 4 Rendered Vertically by Default) -->
+            <div id="edge-approaches-container" style="display: flex; flex-direction: column; gap: 20px;">
+                <!-- Populated dynamically via JS -->
             </div>
         </div>
     </div>
@@ -5160,21 +5058,37 @@ def generate_dashboard(symbols):
             }}
         }}
 
-        // ── Edge Scanner Tab Logic (Live BUY / SELL Trade Desk) ──────────────
+        // ── Edge Scanner Tab Logic (4 Vertical Approaches + Common Filters) ──
         let edgeScannerRows = [];
         let seenEdgeTickets = new Set();
         let edgeTicketsPrimed = false;
-        const EDGE_BULLISH_TYPES = new Set([
-            'BULLISH_CROSSOVER', 'MOMENTUM_START', 'MACD_INCREASE',
-            'HISTOGRAM_ACCELERATING', 'MULTIDAY_ACCUMULATION'
-        ]);
-        const EDGE_SETUP_LABELS = {{
-            'BUY_DIP_45M_DAILY': 'BUY #1+ Dip (45M+1D)',
-            'BUY_DIP_45M': 'BUY #1 Dip (45M)',
-            'BUY_EARLY_VOL': 'BUY #2 Early Vol',
-            'SELL_FAKE_BOUNCE': 'SELL #1 Fade Rally',
-            'BUY_FLIP_BEARCROSS': 'BUY #3 BearTrap Flip'
-        }};
+
+        const EDGE_APPROACHES = [
+            {{
+                code: 'BUY_DIP_45M',
+                title: '🟢 Approach 1: BUY — Dip into 45M (+Daily) Uptrend',
+                rule: 'Bullish Alert + Day Chg < 0% + 45m Hist > 0 (Target +2.0% / SL -1.0% if Daily Hist > 0, else +1.5% / -0.75%)',
+                accent: '#10b981'
+            }},
+            {{
+                code: 'BUY_EARLY_VOL',
+                title: '⚡ Approach 2: BUY — Early Volume Breakout (< 13:30 IST)',
+                rule: 'Bullish Alert before 13:30 + Vol Ratio > 150% (Target +1.0% / SL -0.5%)',
+                accent: '#fbbf24'
+            }},
+            {{
+                code: 'SELL_FAKE_BOUNCE',
+                title: '🔴 Approach 3: SELL (Short) — Fade Fake Green Rally',
+                rule: 'Bullish Alert + Day Chg > +1.0% + 45m Hist < 0 (Target +1.2% drop / SL -0.6% rise)',
+                accent: '#ef4444'
+            }},
+            {{
+                code: 'BUY_FLIP_BEARCROSS',
+                title: '🔄 Approach 4: BUY — Bear-Trap Shakeout (Flip Bearish Crossover)',
+                rule: 'BEARISH_CROSSOVER + Day Chg < 0% + 45m Hist > 0 (Target +1.2% / SL -0.6%)',
+                accent: '#60a5fa'
+            }}
+        ];
 
         function parseEdgeAlerts() {{
             const jsonEl = document.getElementById('edge-alerts-json');
@@ -5190,9 +5104,7 @@ def generate_dashboard(symbols):
             const latestDate = edgeScannerRows.length ? (edgeScannerRows[0][0] || '').slice(0, 10) : '';
             const newTickets = [];
             for (const r of edgeScannerRows) {{
-                const setupCode = r[17];
-                if (!setupCode) continue;
-                const ticketKey = r[0] + '|' + r[1] + '|' + setupCode;
+                const ticketKey = r[0] + '|' + r[1] + '|' + r[2];
                 if (!seenEdgeTickets.has(ticketKey)) {{
                     seenEdgeTickets.add(ticketKey);
                     if (edgeTicketsPrimed && r[0].slice(0, 10) === latestDate) {{
@@ -5209,8 +5121,8 @@ def generate_dashboard(symbols):
                     playAudioPattern('tada');
                 }}
                 if (typeof showToast === 'function') {{
-                    const pStr = newest[3] !== null ? '₹' + newest[3].toFixed(2) : '';
-                    showToast(`⚡ ${{newest[18]}} SIGNAL: ${{newest[1]}} @ ${{pStr}} (${{EDGE_SETUP_LABELS[newest[17]] || newest[17]}})`, false);
+                    const pStr = newest[4] !== null ? '₹' + newest[4].toFixed(2) : '';
+                    showToast(`⚡ ${{newest[3]}} SIGNAL: ${{newest[1]}} @ ${{pStr}} (${{newest[2]}})`, false);
                 }}
             }}
             return edgeScannerRows;
@@ -5244,70 +5156,7 @@ def generate_dashboard(symbols):
             }}
         }}
 
-        function markEdgeCustom() {{
-            const presetEl = document.getElementById('inp-edge-preset');
-            if (presetEl && presetEl.value !== 'ALL_CUSTOM') {{
-                presetEl.value = 'ALL_CUSTOM';
-            }}
-        }}
-
-        function clearEdgeThresholdInputs() {{
-            const ids = [
-                'inp-edge-max-time', 'inp-edge-min-dc', 'inp-edge-max-dc',
-                'inp-edge-min-h45', 'inp-edge-max-h45', 'inp-edge-min-hd',
-                'inp-edge-min-rd', 'inp-edge-min-vr', 'inp-edge-min-m15'
-            ];
-            ids.forEach(id => {{
-                const el = document.getElementById(id);
-                if (el) el.value = '';
-            }});
-        }}
-
-        function applyEdgePreset() {{
-            const preset = document.getElementById('inp-edge-preset').value;
-            clearEdgeThresholdInputs();
-            const scopeEl = document.getElementById('inp-edge-scope');
-
-            if (preset === 'ALL_4_SETUPS') {{
-                scopeEl.value = 'ALL';
-            }} else if (preset === 'BUY_DIP_45M') {{
-                scopeEl.value = 'BULLISH';
-                document.getElementById('inp-edge-max-dc').value = '-0.001';
-                document.getElementById('inp-edge-min-h45').value = '0.001';
-            }} else if (preset === 'BUY_DIP_45M_DAILY') {{
-                scopeEl.value = 'BULLISH';
-                document.getElementById('inp-edge-max-dc').value = '-0.001';
-                document.getElementById('inp-edge-min-h45').value = '0.001';
-                document.getElementById('inp-edge-min-hd').value = '0.001';
-            }} else if (preset === 'BUY_EARLY_VOL') {{
-                scopeEl.value = 'BULLISH';
-                document.getElementById('inp-edge-max-time').value = '13:30';
-                document.getElementById('inp-edge-min-vr').value = '150.1';
-            }} else if (preset === 'SELL_FAKE_BOUNCE') {{
-                scopeEl.value = 'BULLISH';
-                document.getElementById('inp-edge-min-dc').value = '1.001';
-                document.getElementById('inp-edge-max-h45').value = '-0.001';
-            }} else if (preset === 'BUY_FLIP_BEARCROSS') {{
-                scopeEl.value = 'BEARISH_CROSSOVER';
-                document.getElementById('inp-edge-max-dc').value = '-0.001';
-                document.getElementById('inp-edge-min-h45').value = '0.001';
-            }} else if (preset === 'BULLISH_DRYUP') {{
-                scopeEl.value = 'VOLUME_DRYUP';
-                document.getElementById('inp-edge-min-h45').value = '0.001';
-                document.getElementById('inp-edge-min-rd').value = '55';
-            }} else if (preset === 'MACD15_VOL100') {{
-                scopeEl.value = 'BULLISH';
-                document.getElementById('inp-edge-min-m15').value = '15.01';
-                document.getElementById('inp-edge-min-vr').value = '100.1';
-            }} else {{
-                scopeEl.value = 'ALL';
-            }}
-            localStorage.setItem('edge_filter_preset_v2', preset);
-            renderEdgeScanner();
-        }}
-
         function resetEdgeFilters() {{
-            document.getElementById('inp-edge-preset').value = 'ALL_4_SETUPS';
             document.getElementById('inp-edge-date').value = 'ALL';
             document.getElementById('inp-edge-side').value = 'ALL';
             document.getElementById('inp-edge-status').value = 'ALL';
@@ -5315,184 +5164,51 @@ def generate_dashboard(symbols):
             document.getElementById('inp-edge-sort').value = 'time_desc';
             document.getElementById('inp-edge-dedup').checked = true;
             localStorage.removeItem('edge_filter_date');
-            localStorage.removeItem('edge_filter_preset_v2');
-            applyEdgePreset();
+            renderEdgeScanner();
         }}
 
-        function parseOptionalFloat(id) {{
-            const el = document.getElementById(id);
-            if (!el) return null;
-            const raw = el.value.trim();
-            if (raw === '') return null;
-            const num = parseFloat(raw);
-            return isNaN(num) ? null : num;
+        function computeEdgeStats(rows) {{
+            const buyCount = rows.filter(r => r[3] === 'BUY').length;
+            const sellCount = rows.filter(r => r[3] === 'SELL').length;
+            const activeCount = rows.filter(r => r[9] === 'ACTIVE').length;
+            const tpCount = rows.filter(r => r[9] === 'TP_HIT').length;
+            const slCount = rows.filter(r => r[9] === 'SL_HIT').length;
+
+            const simRows = rows.filter(r => r[8] !== null && r[8] !== undefined);
+            const wins = simRows.filter(r => r[8] > 0).length;
+            const grossWin = simRows.filter(r => r[8] > 0).reduce((acc, r) => acc + r[8], 0);
+            const grossLoss = Math.abs(simRows.filter(r => r[8] <= 0).reduce((acc, r) => acc + r[8], 0));
+            const netRet = simRows.reduce((acc, r) => acc + r[8], 0);
+
+            const mfeVals = rows.map(r => r[11]).filter(v => v !== null && v !== undefined);
+            const maeVals = rows.map(r => r[12]).filter(v => v !== null && v !== undefined);
+
+            const winPct = simRows.length > 0 ? (wins / simRows.length) * 100 : null;
+            const avgRet = simRows.length > 0 ? netRet / simRows.length : null;
+            const pf = simRows.length > 0 ? (grossLoss > 0 ? (grossWin / grossLoss) : (grossWin > 0 ? 99.0 : 0)) : null;
+            const avgMfe = mfeVals.length > 0 ? mfeVals.reduce((a, b) => a + b, 0) / mfeVals.length : null;
+            const avgMae = maeVals.length > 0 ? maeVals.reduce((a, b) => a + b, 0) / maeVals.length : null;
+
+            return {{
+                total: rows.length, buyCount, sellCount, activeCount, tpCount, slCount,
+                winPct, grossWin, grossLoss, netRet, avgRet, pf, avgMfe, avgMae
+            }};
         }}
 
-        function renderEdgeScanner() {{
-            if (!edgeScannerRows.length) parseEdgeAlerts();
-            const tbody = document.getElementById('edge-table-body');
-            if (!tbody) return;
-
-            const preset = document.getElementById('inp-edge-preset').value || 'ALL_4_SETUPS';
-            const dateFilter = document.getElementById('inp-edge-date').value || 'ALL';
-            localStorage.setItem('edge_filter_date', dateFilter);
-
-            const sideFilter = document.getElementById('inp-edge-side').value || 'ALL';
-            const statusFilter = document.getElementById('inp-edge-status').value || 'ALL';
-            const symFilter = (document.getElementById('inp-edge-symbol').value || '').trim().toUpperCase();
-            const sortBy = document.getElementById('inp-edge-sort').value || 'time_desc';
-            const scope = document.getElementById('inp-edge-scope').value || 'ALL';
-            const maxTime = (document.getElementById('inp-edge-max-time').value || '').trim();
-            const minDc = parseOptionalFloat('inp-edge-min-dc');
-            const maxDc = parseOptionalFloat('inp-edge-max-dc');
-            const minH45 = parseOptionalFloat('inp-edge-min-h45');
-            const maxH45 = parseOptionalFloat('inp-edge-max-h45');
-            const minHd = parseOptionalFloat('inp-edge-min-hd');
-            const minRd = parseOptionalFloat('inp-edge-min-rd');
-            const minVr = parseOptionalFloat('inp-edge-min-vr');
-            const minM15 = parseOptionalFloat('inp-edge-min-m15');
-            const dedup = document.getElementById('inp-edge-dedup').checked;
-
-            let matches = edgeScannerRows.filter(r => {{
-                const ts = r[0] || '';
-                const sym = r[1] || '';
-                const at = r[2] || '';
-                const dc = r[4];
-                const m15 = r[5];
-                const h45 = r[6];
-                const hd = r[7];
-                const rd = r[9];
-                const vr = r[10];
-                const simState = r[15];
-                const setupCode = r[17];
-                const side = r[18];
-
-                if (preset === 'ALL_4_SETUPS' && !setupCode) return false;
-                if (dateFilter !== 'ALL' && ts.slice(0, 10) !== dateFilter) return false;
-                if (sideFilter !== 'ALL' && side !== sideFilter) return false;
-                if (statusFilter !== 'ALL' && simState !== statusFilter) return false;
-                if (symFilter && !sym.toUpperCase().includes(symFilter)) return false;
-
-                if (preset !== 'ALL_4_SETUPS') {{
-                    if (scope === 'BULLISH' && !EDGE_BULLISH_TYPES.has(at)) return false;
-                    if (scope === 'BEARISH_CROSSOVER' && at !== 'BEARISH_CROSSOVER') return false;
-                    if (scope === 'VOLUME_DRYUP' && at !== 'VOLUME_DRYUP') return false;
-
-                    if (maxTime && ts.slice(11, 16) > maxTime) return false;
-                    if (minDc !== null && (dc === null || dc < minDc)) return false;
-                    if (maxDc !== null && (dc === null || dc > maxDc)) return false;
-                    if (minH45 !== null && (h45 === null || h45 < minH45)) return false;
-                    if (maxH45 !== null && (h45 === null || h45 > maxH45)) return false;
-                    if (minHd !== null && (hd === null || hd < minHd)) return false;
-                    if (minRd !== null && (rd === null || rd < minRd)) return false;
-                    if (minVr !== null && (vr === null || vr < minVr)) return false;
-                    if (minM15 !== null && (m15 === null || m15 < minM15)) return false;
-                }}
-                return true;
-            }});
-
-            if (dedup) {{
-                // Chronological earliest ticket per (date, symbol, setup) in ALL_4_SETUPS, else per (date, symbol)
-                matches.sort((a, b) => a[0].localeCompare(b[0]));
-                const seen = new Set();
-                const deduped = [];
-                for (const r of matches) {{
-                    const key = preset === 'ALL_4_SETUPS'
-                        ? (r[0].slice(0, 10) + '|' + r[1] + '|' + r[17])
-                        : (r[0].slice(0, 10) + '|' + r[1]);
-                    if (!seen.has(key)) {{
-                        seen.add(key);
-                        deduped.push(r);
-                    }}
-                }}
-                matches = deduped;
+        function buildEdgeRowsHtml(rows) {{
+            if (rows.length === 0) {{
+                return '<tr><td colspan="13" style="text-align:center; padding: 24px; color: var(--text-muted);">No tickets match the current common filters for this approach.</td></tr>';
             }}
-
-            // Compute live trading KPIs
-            const buyCount = matches.filter(r => r[18] === 'BUY').length;
-            const sellCount = matches.filter(r => r[18] === 'SELL').length;
-            const activeCount = matches.filter(r => r[15] === 'ACTIVE').length;
-            const tpCount = matches.filter(r => r[15] === 'TP_HIT').length;
-            const slCount = matches.filter(r => r[15] === 'SL_HIT').length;
-
-            const simRows = matches.filter(r => r[14] !== null && r[14] !== undefined);
-            const wins = simRows.filter(r => r[14] > 0).length;
-            const grossWin = simRows.filter(r => r[14] > 0).reduce((acc, r) => acc + r[14], 0);
-            const grossLoss = Math.abs(simRows.filter(r => r[14] <= 0).reduce((acc, r) => acc + r[14], 0));
-            const netRet = simRows.reduce((acc, r) => acc + r[14], 0);
-
-            const mfeVals = matches.map(r => r[21]).filter(v => v !== null && v !== undefined);
-            const maeVals = matches.map(r => r[22]).filter(v => v !== null && v !== undefined);
-
-            document.getElementById('edge-kpi-count').textContent = matches.length;
-            document.getElementById('edge-kpi-syms').textContent = `${{buyCount}} BUY | ${{sellCount}} SELL`;
-            document.getElementById('edge-kpi-active').textContent = `${{activeCount}} Active`;
-
-            if (simRows.length > 0) {{
-                const winPct = (wins / simRows.length) * 100;
-                const avgRet = netRet / simRows.length;
-                const pf = grossLoss > 0 ? (grossWin / grossLoss) : (grossWin > 0 ? 99.0 : 0);
-
-                document.getElementById('edge-kpi-win').textContent = winPct.toFixed(1) + '%';
-                document.getElementById('edge-kpi-win-sub').textContent = `TP: ${{tpCount}} | SL: ${{slCount}}`;
-                document.getElementById('edge-kpi-pf').textContent = pf.toFixed(2);
-                document.getElementById('edge-kpi-pf').style.color = pf >= 1.5 ? '#10b981' : pf >= 1.0 ? '#fbbf24' : '#ef4444';
-                document.getElementById('edge-kpi-pf-sub').textContent = `+${{grossWin.toFixed(1)}}% / -${{grossLoss.toFixed(1)}}%`;
-                document.getElementById('edge-kpi-net').textContent = (netRet >= 0 ? '+' : '') + netRet.toFixed(1) + '%';
-                document.getElementById('edge-kpi-net').style.color = netRet >= 0 ? '#10b981' : '#ef4444';
-                document.getElementById('edge-kpi-avg').textContent = `Avg: ${{(avgRet >= 0 ? '+' : '') + avgRet.toFixed(3)}}% / trade`;
-            }} else {{
-                document.getElementById('edge-kpi-win').textContent = '—';
-                document.getElementById('edge-kpi-win-sub').textContent = 'TP: 0 | SL: 0';
-                document.getElementById('edge-kpi-pf').textContent = '—';
-                document.getElementById('edge-kpi-pf-sub').textContent = 'Gross Win / Gross Loss';
-                document.getElementById('edge-kpi-net').textContent = '—';
-                document.getElementById('edge-kpi-avg').textContent = 'Avg: — / trade';
-            }}
-
-            if (mfeVals.length > 0 && maeVals.length > 0) {{
-                const avgMfe = mfeVals.reduce((a, b) => a + b, 0) / mfeVals.length;
-                const avgMae = maeVals.reduce((a, b) => a + b, 0) / maeVals.length;
-                document.getElementById('edge-kpi-mfemae').textContent = `MFE: +${{avgMfe.toFixed(2)}}% | MAE: ${{avgMae.toFixed(2)}}%`;
-            }} else {{
-                document.getElementById('edge-kpi-mfemae').textContent = 'MFE: — | MAE: —';
-            }}
-
-            // Sort display rows
-            matches.sort((a, b) => {{
-                if (sortBy === 'time_asc') return a[0].localeCompare(b[0]);
-                if (sortBy === 'ret_desc') return (b[14] ?? -999) - (a[14] ?? -999);
-                if (sortBy === 'vr_desc') return (b[10] ?? -999) - (a[10] ?? -999);
-                if (sortBy === 'mfe_desc') return (b[21] ?? -999) - (a[21] ?? -999);
-                return b[0].localeCompare(a[0]);
-            }});
-
-            const displayRows = matches.slice(0, 500);
-            document.getElementById('edge-table-subtitle').textContent =
-                matches.length > 500
-                    ? `Showing top 500 of ${{matches.length}} trade tickets`
-                    : `Showing ${{matches.length}} trade tickets`;
-
-            if (displayRows.length === 0) {{
-                tbody.innerHTML = '<tr><td colspan="14" style="text-align:center; padding: 36px; color: var(--text-muted);">No trade tickets match the selected setup, status, and date filters.</td></tr>';
-                return;
-            }}
-
+            const displayRows = rows.slice(0, 250);
             let htmlOut = '';
             for (const r of displayRows) {{
-                const [ts, sym, at, p, dc, m15, h45, hd, r15, rd, vr, pcr, oi, latPx, simRet, simState, hitTime, setupCode, side, tpPct, slPct, mfe, mae, retroSt] = r;
+                const [ts, sym, setupCode, side, p, tpPct, slPct, latPx, simRet, simState, hitTime, mfe, mae, dc, h45, hd, vr] = r;
                 const isSell = (side === 'SELL');
                 const actionColor = isSell ? '#ef4444' : '#10b981';
                 const actionLabel = isSell ? '🔴 SELL' : '🟢 BUY';
 
-                let setupLabel = EDGE_SETUP_LABELS[setupCode] || at.replace(/_/g, ' ');
-                if (preset === 'BUY_EARLY_VOL' && setupCode !== 'BUY_EARLY_VOL') setupLabel = 'BUY #2 Early Vol';
-
-                const useTp = (preset === 'BUY_EARLY_VOL') ? 1.0 : (tpPct || 1.5);
-                const useSl = (preset === 'BUY_EARLY_VOL') ? 0.5 : (slPct || 0.75);
-
-                const tgtPx = p !== null ? (isSell ? p * (1 - useTp / 100) : p * (1 + useTp / 100)) : null;
-                const slPx = p !== null ? (isSell ? p * (1 + useSl / 100) : p * (1 - useSl / 100)) : null;
+                const tgtPx = p !== null ? (isSell ? p * (1 - tpPct / 100) : p * (1 + tpPct / 100)) : null;
+                const slPx = p !== null ? (isSell ? p * (1 + slPct / 100) : p * (1 - slPct / 100)) : null;
 
                 let stLabel = simState || 'ACTIVE';
                 let stColor = '#3b82f6';
@@ -5525,10 +5241,9 @@ def generate_dashboard(symbols):
                     <td style="font-size: 12px;">${{ts}}</td>
                     <td><span style="color: ${{actionColor}}; font-weight: bold; background: ${{actionColor}}18; padding: 3px 8px; border-radius: 6px; font-size: 11px;">${{actionLabel}}</span></td>
                     <td style="font-weight: bold; color: #fff;">${{sym}}</td>
-                    <td style="font-size: 11px; color: #cbd5e1;">${{setupLabel}}</td>
                     <td style="font-weight: 600;">${{p !== null ? '₹' + p.toFixed(2) : '—'}}</td>
-                    <td style="color: #10b981; font-weight: 600;">${{tgtPx !== null ? '₹' + tgtPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(${{useTp}}%)</span></td>
-                    <td style="color: #ef4444; font-weight: 600;">${{slPx !== null ? '₹' + slPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(${{useSl}}%)</span></td>
+                    <td style="color: #10b981; font-weight: 600;">${{tgtPx !== null ? '₹' + tgtPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(${{tpPct}}%)</span></td>
+                    <td style="color: #ef4444; font-weight: 600;">${{slPx !== null ? '₹' + slPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(${{slPct}}%)</span></td>
                     <td>${{latPx !== null ? '₹' + latPx.toFixed(2) : '—'}}</td>
                     <td><span style="color: ${{stColor}}; font-weight: bold; background: ${{stColor}}18; padding: 2px 8px; border-radius: 12px; font-size: 11px;">${{stLabel}}</span></td>
                     <td style="font-weight: bold; color: ${{retColor}};">${{retStr}}</td>
@@ -5538,7 +5253,142 @@ def generate_dashboard(symbols):
                     <td style="font-weight: bold; color: ${{vrColor}};">${{vrStr}}</td>
                 </tr>`;
             }}
-            tbody.innerHTML = htmlOut;
+            return htmlOut;
+        }}
+
+        function renderEdgeScanner() {{
+            if (!edgeScannerRows.length) parseEdgeAlerts();
+            const container = document.getElementById('edge-approaches-container');
+            if (!container) return;
+
+            const dateFilter = document.getElementById('inp-edge-date').value || 'ALL';
+            localStorage.setItem('edge_filter_date', dateFilter);
+
+            const sideFilter = document.getElementById('inp-edge-side').value || 'ALL';
+            const statusFilter = document.getElementById('inp-edge-status').value || 'ALL';
+            const symFilter = (document.getElementById('inp-edge-symbol').value || '').trim().toUpperCase();
+            const sortBy = document.getElementById('inp-edge-sort').value || 'time_desc';
+            const dedup = document.getElementById('inp-edge-dedup').checked;
+
+            let commonFiltered = edgeScannerRows.filter(r => {{
+                const ts = r[0] || '';
+                const sym = r[1] || '';
+                const side = r[3];
+                const simState = r[9];
+
+                if (dateFilter !== 'ALL' && ts.slice(0, 10) !== dateFilter) return false;
+                if (sideFilter !== 'ALL' && side !== sideFilter) return false;
+                if (statusFilter !== 'ALL' && simState !== statusFilter) return false;
+                if (symFilter && !sym.toUpperCase().includes(symFilter)) return false;
+                return true;
+            }});
+
+            if (dedup) {{
+                // Chronological earliest ticket per (date, symbol, setupCode)
+                commonFiltered.sort((a, b) => a[0].localeCompare(b[0]));
+                const seen = new Set();
+                const deduped = [];
+                for (const r of commonFiltered) {{
+                    const key = r[0].slice(0, 10) + '|' + r[1] + '|' + r[2];
+                    if (!seen.has(key)) {{
+                        seen.add(key);
+                        deduped.push(r);
+                    }}
+                }}
+                commonFiltered = deduped;
+            }}
+
+            // Sort across all filtered rows
+            commonFiltered.sort((a, b) => {{
+                if (sortBy === 'time_asc') return a[0].localeCompare(b[0]);
+                if (sortBy === 'ret_desc') return (b[8] ?? -999) - (a[8] ?? -999);
+                if (sortBy === 'vr_desc') return (b[16] ?? -999) - (a[16] ?? -999);
+                if (sortBy === 'mfe_desc') return (b[11] ?? -999) - (a[11] ?? -999);
+                return b[0].localeCompare(a[0]);
+            }});
+
+            // Update combined top KPIs
+            const tot = computeEdgeStats(commonFiltered);
+            document.getElementById('edge-kpi-count').textContent = tot.total;
+            document.getElementById('edge-kpi-syms').textContent = `${{tot.buyCount}} BUY | ${{tot.sellCount}} SELL`;
+            document.getElementById('edge-kpi-active').textContent = `${{tot.activeCount}} Active`;
+
+            if (tot.winPct !== null) {{
+                document.getElementById('edge-kpi-win').textContent = tot.winPct.toFixed(1) + '%';
+                document.getElementById('edge-kpi-win-sub').textContent = `TP: ${{tot.tpCount}} | SL: ${{tot.slCount}}`;
+                document.getElementById('edge-kpi-pf').textContent = tot.pf.toFixed(2);
+                document.getElementById('edge-kpi-pf').style.color = tot.pf >= 1.5 ? '#10b981' : tot.pf >= 1.0 ? '#fbbf24' : '#ef4444';
+                document.getElementById('edge-kpi-pf-sub').textContent = `+${{tot.grossWin.toFixed(1)}}% / -${{tot.grossLoss.toFixed(1)}}%`;
+                document.getElementById('edge-kpi-net').textContent = (tot.netRet >= 0 ? '+' : '') + tot.netRet.toFixed(1) + '%';
+                document.getElementById('edge-kpi-net').style.color = tot.netRet >= 0 ? '#10b981' : '#ef4444';
+                document.getElementById('edge-kpi-avg').textContent = `Avg: ${{(tot.avgRet >= 0 ? '+' : '') + tot.avgRet.toFixed(3)}}% / trade`;
+            }} else {{
+                document.getElementById('edge-kpi-win').textContent = '—';
+                document.getElementById('edge-kpi-win-sub').textContent = 'TP: 0 | SL: 0';
+                document.getElementById('edge-kpi-pf').textContent = '—';
+                document.getElementById('edge-kpi-pf-sub').textContent = 'Gross Win / Gross Loss';
+                document.getElementById('edge-kpi-net').textContent = '—';
+                document.getElementById('edge-kpi-avg').textContent = 'Avg: — / trade';
+            }}
+
+            if (tot.avgMfe !== null && tot.avgMae !== null) {{
+                document.getElementById('edge-kpi-mfemae').textContent = `MFE: +${{tot.avgMfe.toFixed(2)}}% | MAE: ${{tot.avgMae.toFixed(2)}}%`;
+            }} else {{
+                document.getElementById('edge-kpi-mfemae').textContent = 'MFE: — | MAE: —';
+            }}
+
+            // Render all 4 approaches vertically
+            let sectionsHtml = '';
+            for (const app of EDGE_APPROACHES) {{
+                const appRows = commonFiltered.filter(r => r[2] === app.code);
+                const st = computeEdgeStats(appRows);
+                const pfBadge = st.pf !== null ? `PF ${{st.pf.toFixed(2)}}` : 'PF —';
+                const pfColor = st.pf === null ? '#9ca3af' : st.pf >= 1.5 ? '#10b981' : st.pf >= 1.0 ? '#fbbf24' : '#ef4444';
+                const winBadge = st.winPct !== null ? `Win ${{st.winPct.toFixed(1)}}%` : 'Win —';
+                const netBadge = st.winPct !== null ? `${{st.netRet >= 0 ? '+' : ''}}${{st.netRet.toFixed(1)}}%` : '—';
+                const netColor = st.winPct === null ? '#9ca3af' : st.netRet >= 0 ? '#10b981' : '#ef4444';
+                const countCap = appRows.length > 250 ? `Showing top 250 of ${{appRows.length}}` : `${{appRows.length}} tickets`;
+
+                sectionsHtml += `
+                <div class="card" style="margin-bottom: 0; border-left: 4px solid ${{app.accent}};">
+                    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 12px;">
+                        <div>
+                            <h2 style="margin-bottom: 4px; font-size: 17px;">${{app.title}}</h2>
+                            <div style="font-size: 12px; color: var(--text-muted);">${{app.rule}} &bull; <strong style="color:#cbd5e1;">${{countCap}}</strong> (${{st.activeCount}} Active)</div>
+                        </div>
+                        <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; font-weight: bold;">
+                            <span style="background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); padding: 4px 10px; border-radius: 6px; color: #fff;">${{winBadge}} (TP ${{st.tpCount}} / SL ${{st.slCount}})</span>
+                            <span style="background: ${{pfColor}}18; border: 1px solid ${{pfColor}}40; padding: 4px 10px; border-radius: 6px; color: ${{pfColor}};">${{pfBadge}}</span>
+                            <span style="background: ${{netColor}}18; border: 1px solid ${{netColor}}40; padding: 4px 10px; border-radius: 6px; color: ${{netColor}};">Net: ${{netBadge}}</span>
+                        </div>
+                    </div>
+                    <div class="table-wrap" style="max-height: 360px;">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Time</th>
+                                    <th>Action</th>
+                                    <th>Symbol</th>
+                                    <th>Entry ₹</th>
+                                    <th>Target ₹</th>
+                                    <th>Stop Loss ₹</th>
+                                    <th>Live / Exit ₹</th>
+                                    <th>Status</th>
+                                    <th>Trade P&amp;L</th>
+                                    <th>Peak / DD</th>
+                                    <th>Day %</th>
+                                    <th>45m Hist</th>
+                                    <th>Vol %</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                ${{buildEdgeRowsHtml(appRows)}}
+                            </tbody>
+                        </table>
+                    </div>
+                </div>`;
+            }}
+            container.innerHTML = sectionsHtml;
         }}
 
         function initEdgeScanner() {{
@@ -5547,10 +5397,7 @@ def generate_dashboard(symbols):
                 soundCb.checked = false;
             }}
             populateEdgeDates();
-            const savedPreset = localStorage.getItem('edge_filter_preset_v2') || 'ALL_4_SETUPS';
-            const presetEl = document.getElementById('inp-edge-preset');
-            if (presetEl) presetEl.value = savedPreset;
-            applyEdgePreset();
+            renderEdgeScanner();
         }}
 
         loadConfig();
