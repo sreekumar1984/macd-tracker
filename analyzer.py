@@ -1474,9 +1474,17 @@ def generate_dashboard(symbols):
                 FROM alert_retrospectives
                 GROUP BY symbol, alert_timestamp, alert_type
             ) r ON a.symbol = r.symbol AND a.timestamp = r.alert_timestamp AND a.alert_type = r.alert_type
+            WHERE (
+                (a.alert_type IN ('BULLISH_CROSSOVER', 'MOMENTUM_START', 'MACD_INCREASE', 'HISTOGRAM_ACCELERATING', 'MULTIDAY_ACCUMULATION')
+                 AND (
+                     (a.day_change < 0 AND a.macd_hist_45 > 0)
+                     OR (a.day_change > 1.0 AND a.macd_hist_45 < 0)
+                     OR (substr(a.timestamp, 12, 5) <= '13:30' AND a.average_volume > 0 AND (a.volume / a.average_volume) * 100.0 > 150.0)
+                 ))
+                OR (a.alert_type = 'BEARISH_CROSSOVER' AND a.day_change < 0 AND a.macd_hist_45 > 0)
+            )
             GROUP BY a.symbol, a.timestamp, a.alert_type
             ORDER BY a.timestamp DESC
-            LIMIT 25000
         """)
 
         edge_bull_types = {
@@ -3259,12 +3267,16 @@ def generate_dashboard(symbols):
                 </div>
 
                 <!-- Common Filter Row -->
-                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 12px; align-items: end;">
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin-bottom: 12px; align-items: end;">
                     <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-date">📅 Filter by Date</label>
-                        <select id="inp-edge-date" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                        <label for="inp-edge-date">📅 Date Preset / Older Dates</label>
+                        <select id="inp-edge-date" onchange="onEdgeDateSelectChange()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="ALL">All Dates</option>
                         </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-date-picker">🗓️ Pick Specific Date</label>
+                        <input type="date" id="inp-edge-date-picker" onchange="onEdgeDatePickerChange()" style="width: 100%; padding: 7px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; color-scheme: dark; cursor: pointer;">
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
                         <label for="inp-edge-side">⚡ Action</label>
@@ -3298,6 +3310,11 @@ def generate_dashboard(symbols):
                             <option value="mfe_desc">Peak MFE (High &rarr; Low)</option>
                         </select>
                     </div>
+                </div>
+
+                <!-- Quick Date Pills -->
+                <div id="edge-date-pills" style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px;">
+                    <!-- Populated dynamically via JS -->
                 </div>
 
                 <!-- Toggles Row -->
@@ -5062,6 +5079,7 @@ def generate_dashboard(symbols):
         let edgeScannerRows = [];
         let seenEdgeTickets = new Set();
         let edgeTicketsPrimed = false;
+        let edgeDateInitialized = false;
 
         const EDGE_APPROACHES = [
             {{
@@ -5128,18 +5146,62 @@ def generate_dashboard(symbols):
             return edgeScannerRows;
         }}
 
+        function syncEdgeDateControls(selectedDate) {{
+            const sel = document.getElementById('inp-edge-date');
+            const picker = document.getElementById('inp-edge-date-picker');
+            if (sel) sel.value = selectedDate;
+            if (picker) picker.value = (selectedDate && selectedDate !== 'ALL') ? selectedDate : '';
+            localStorage.setItem('edge_filter_date', selectedDate || 'ALL');
+            document.querySelectorAll('.edge-date-pill').forEach(btn => {{
+                const isActive = btn.getAttribute('data-date') === (selectedDate || 'ALL');
+                btn.style.background = isActive ? '#3b82f6' : '#0f172a';
+                btn.style.borderColor = isActive ? '#3b82f6' : 'var(--border)';
+                btn.style.color = isActive ? '#fff' : '#cbd5e1';
+            }});
+        }}
+
+        function setEdgeDate(dateVal) {{
+            const target = dateVal || 'ALL';
+            const sel = document.getElementById('inp-edge-date');
+            if (sel && target !== 'ALL' && !Array.from(sel.options).some(o => o.value === target)) {{
+                const opt = document.createElement('option');
+                opt.value = target;
+                opt.textContent = target;
+                sel.appendChild(opt);
+            }}
+            syncEdgeDateControls(target);
+            renderEdgeScanner();
+        }}
+
+        function onEdgeDateSelectChange() {{
+            const sel = document.getElementById('inp-edge-date');
+            setEdgeDate(sel ? sel.value : 'ALL');
+        }}
+
+        function onEdgeDatePickerChange() {{
+            const picker = document.getElementById('inp-edge-date-picker');
+            const val = picker && picker.value ? picker.value : 'ALL';
+            setEdgeDate(val);
+        }}
+
         function populateEdgeDates() {{
             const rows = parseEdgeAlerts();
             const sel = document.getElementById('inp-edge-date');
+            const picker = document.getElementById('inp-edge-date-picker');
+            const pillsDiv = document.getElementById('edge-date-pills');
             if (!sel) return;
 
-            const savedDate = sel.value || localStorage.getItem('edge_filter_date') || 'ALL';
-            const datesSet = new Set();
+            const activeDate = edgeDateInitialized
+                ? (sel.value || 'ALL')
+                : (localStorage.getItem('edge_filter_date') || 'ALL');
+            edgeDateInitialized = true;
+
+            const dateCounts = {{}};
             rows.forEach(r => {{
                 const d = (r[0] || '').slice(0, 10);
-                if (d) datesSet.add(d);
+                if (d) dateCounts[d] = (dateCounts[d] || 0) + 1;
             }});
-            const dates = Array.from(datesSet).sort().reverse();
+            const dates = Object.keys(dateCounts).sort().reverse();
 
             sel.innerHTML = `<option value="ALL">All Dates (${{dates.length}} days)</option>`;
             dates.forEach((d, idx) => {{
@@ -5149,21 +5211,33 @@ def generate_dashboard(symbols):
                 sel.appendChild(opt);
             }});
 
-            if (savedDate === 'ALL' || dates.includes(savedDate)) {{
-                sel.value = savedDate;
-            }} else {{
-                sel.value = 'ALL';
+            if (picker && dates.length > 0) {{
+                picker.min = dates[dates.length - 1];
+                picker.max = dates[0];
             }}
+
+            if (pillsDiv) {{
+                let pillsHtml = `<span style="font-size: 11px; color: var(--text-muted); margin-right: 4px;">Quick Dates:</span>`;
+                pillsHtml += `<button type="button" class="edge-date-pill" data-date="ALL" onclick="setEdgeDate('ALL')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;">All (${{dates.length}}d)</button>`;
+                dates.forEach((d, idx) => {{
+                    const label = idx === 0 ? `${{d}} (Latest)` : d;
+                    pillsHtml += `<button type="button" class="edge-date-pill" data-date="${{d}}" onclick="setEdgeDate('${{d}}')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #cbd5e1; font-size: 11px; font-weight: 600; cursor: pointer;">${{label}}</button>`;
+                }});
+                pillsDiv.innerHTML = pillsHtml;
+            }}
+
+            const resolvedDate = (activeDate === 'ALL' || dates.includes(activeDate)) ? activeDate : 'ALL';
+            syncEdgeDateControls(resolvedDate);
         }}
 
         function resetEdgeFilters() {{
-            document.getElementById('inp-edge-date').value = 'ALL';
             document.getElementById('inp-edge-side').value = 'ALL';
             document.getElementById('inp-edge-status').value = 'ALL';
             document.getElementById('inp-edge-symbol').value = '';
             document.getElementById('inp-edge-sort').value = 'time_desc';
             document.getElementById('inp-edge-dedup').checked = true;
             localStorage.removeItem('edge_filter_date');
+            syncEdgeDateControls('ALL');
             renderEdgeScanner();
         }}
 
