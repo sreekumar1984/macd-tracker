@@ -1450,18 +1450,19 @@ def generate_dashboard(symbols):
         from bisect import bisect_right
 
         cursor.execute("""
-            SELECT timestamp, symbol, price
+            SELECT timestamp, symbol, price, macd_hist_45
             FROM macd_records
             WHERE price > 0 AND substr(timestamp,12,8) BETWEEN '09:15:00' AND '15:30:00'
             ORDER BY symbol, timestamp
         """)
         path_map = {}
-        for p_ts, p_sym, p_px in cursor.fetchall():
+        for p_ts, p_sym, p_px, p_h45 in cursor.fetchall():
             p_key = (p_ts[:10], p_sym)
             if p_key not in path_map:
-                path_map[p_key] = ([], [])
+                path_map[p_key] = ([], [], [])
             path_map[p_key][0].append(p_ts)
             path_map[p_key][1].append(p_px)
+            path_map[p_key][2].append(p_h45)
 
         cursor.execute("""
             SELECT
@@ -1492,11 +1493,11 @@ def generate_dashboard(symbols):
             'HISTOGRAM_ACCELERATING', 'MULTIDAY_ACCUMULATION'
         }
 
-        def sim_intraday_trade(dt, sym, ts, entry, side, tp_pct, sl_pct, has_retro):
+        def sim_intraday_trade(dt, sym, ts, entry, side, tp_pct, sl_pct, init_h45, has_retro):
             p_data = path_map.get((dt, sym))
             if not p_data or not entry or entry <= 0:
                 return None, None, ('EOD' if has_retro else 'ACTIVE'), None, None, None
-            ts_arr, px_arr = p_data
+            ts_arr, px_arr, h45_arr = p_data
             lat_px = px_arr[-1]
             idx = bisect_right(ts_arr, ts)
             if idx >= len(px_arr):
@@ -1507,8 +1508,10 @@ def generate_dashboard(symbols):
             hit_state = None
             hit_time = None
             hit_ret = None
+            exit_px = None
             for j in range(idx, len(px_arr)):
                 px = px_arr[j]
+                h45_val = h45_arr[j]
                 r_pct = ((px - entry) / entry * 100.0) if side == 'BUY' else ((entry - px) / entry * 100.0)
                 if r_pct > mfe:
                     mfe = r_pct
@@ -1516,15 +1519,20 @@ def generate_dashboard(symbols):
                     mae = r_pct
                 if hit_state is None:
                     if r_pct <= -sl_pct:
-                        hit_state, hit_time, hit_ret = 'SL_HIT', ts_arr[j][11:16], -sl_pct
+                        hit_state, hit_time, hit_ret, exit_px = 'SL_HIT', ts_arr[j][11:16], -sl_pct, px
                     elif r_pct >= tp_pct:
-                        hit_state, hit_time, hit_ret = 'TP_HIT', ts_arr[j][11:16], tp_pct
+                        hit_state, hit_time, hit_ret, exit_px = 'TP_HIT', ts_arr[j][11:16], tp_pct, px
+                    elif side == 'BUY' and init_h45 is not None and init_h45 > 0 and h45_val is not None and h45_val < 0:
+                        hit_state, hit_time, hit_ret, exit_px = 'EXIT_SIGNAL', ts_arr[j][11:16], r_pct, px
+                    elif side == 'SELL' and init_h45 is not None and init_h45 < 0 and h45_val is not None and h45_val > 0:
+                        hit_state, hit_time, hit_ret, exit_px = 'EXIT_SIGNAL', ts_arr[j][11:16], r_pct, px
             if hit_state is None:
                 live_ret = ((lat_px - entry) / entry * 100.0) if side == 'BUY' else ((entry - lat_px) / entry * 100.0)
                 hit_state = 'EOD' if has_retro else 'ACTIVE'
                 hit_time = ts_arr[-1][11:16]
-                hit_ret = round(live_ret, 2)
-            return round(lat_px, 2), round(hit_ret, 2), hit_state, hit_time, round(mfe, 2), round(mae, 2)
+                hit_ret = live_ret
+                exit_px = lat_px
+            return round(exit_px, 2), round(hit_ret, 2), hit_state, hit_time, round(mfe, 2), round(mae, 2)
 
         for erow in cursor.fetchall():
             e_ts, e_sym, e_at, e_p, e_dc, e_h45, e_hd, e_vol, e_avgv, e_ep, e_ret, e_st = erow
@@ -1548,7 +1556,7 @@ def generate_dashboard(symbols):
 
             for setup_code, side, tp_pct, sl_pct in matched_setups:
                 lat_px, sim_ret, sim_state, hit_time, mfe, mae = sim_intraday_trade(
-                    dt_str, e_sym, e_ts, e_p, side, tp_pct, sl_pct, (e_st is not None)
+                    dt_str, e_sym, e_ts, e_p, side, tp_pct, sl_pct, e_h45, (e_st is not None)
                 )
                 if lat_px is None and e_ep is not None:
                     lat_px = round(e_ep, 2)
@@ -3288,12 +3296,13 @@ def generate_dashboard(symbols):
                         </select>
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
-                        <label for="inp-edge-status">📍 Status</label>
+                        <label for="inp-edge-status">📍 Status / Exit Signal</label>
                         <select id="inp-edge-status" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="ALL" selected>All Statuses</option>
-                            <option value="ACTIVE">🔵 ACTIVE (Open)</option>
-                            <option value="TP_HIT">✅ TP HIT</option>
-                            <option value="SL_HIT">🛑 SL HIT</option>
+                            <option value="ACTIVE">🔵 HOLD / ACTIVE (Open)</option>
+                            <option value="TP_HIT">✅ BOOK TP</option>
+                            <option value="EXIT_SIGNAL">🚪 EXIT SIGNAL (45m Flip)</option>
+                            <option value="SL_HIT">🛑 CUT SL</option>
                             <option value="EOD">⏱️ EOD EXIT</option>
                         </select>
                     </div>
@@ -5079,6 +5088,7 @@ def generate_dashboard(symbols):
         // ── Edge Scanner Tab Logic (4 Vertical Approaches + Common Filters) ──
         let edgeScannerRows = [];
         let seenEdgeTickets = new Set();
+        let seenEdgeExits = new Set();
         let edgeTicketsPrimed = false;
         let edgeDateInitialized = false;
 
@@ -5086,25 +5096,25 @@ def generate_dashboard(symbols):
             {{
                 code: 'BUY_DIP_45M',
                 title: '🟢 Approach 1: BUY — Dip into 45M (+Daily) Uptrend',
-                rule: 'Bullish Alert + Day Chg < 0% + 45m Hist > 0 (Target +2.0% / SL -1.0% if Daily Hist > 0, else +1.5% / -0.75%)',
+                rule: 'Bullish Alert + Day Chg < 0% + 45m Hist > 0 (Target +2.0%/+1.5% | SL -1.0%/-0.75% | Exit on 45m Hist < 0)',
                 accent: '#10b981'
             }},
             {{
                 code: 'BUY_EARLY_VOL',
                 title: '⚡ Approach 2: BUY — Early Volume Breakout (< 13:30 IST)',
-                rule: 'Bullish Alert before 13:30 + Vol Ratio > 150% (Target +1.0% / SL -0.5%)',
+                rule: 'Bullish Alert before 13:30 + Vol Ratio > 150% (Target +1.0% | SL -0.5% | Exit if 45m Hist flips < 0)',
                 accent: '#fbbf24'
             }},
             {{
                 code: 'SELL_FAKE_BOUNCE',
                 title: '🔴 Approach 3: SELL (Short) — Fade Fake Green Rally',
-                rule: 'Bullish Alert + Day Chg > +1.0% + 45m Hist < 0 (Target +1.2% drop / SL -0.6% rise)',
+                rule: 'Bullish Alert + Day Chg > +1.0% + 45m Hist < 0 (Target +1.2% drop | SL -0.6% rise | Exit on 45m Hist > 0)',
                 accent: '#ef4444'
             }},
             {{
                 code: 'BUY_FLIP_BEARCROSS',
                 title: '🔄 Approach 4: BUY — Bear-Trap Shakeout (Flip Bearish Crossover)',
-                rule: 'BEARISH_CROSSOVER + Day Chg < 0% + 45m Hist > 0 (Target +1.2% / SL -0.6%)',
+                rule: 'BEARISH_CROSSOVER + Day Chg < 0% + 45m Hist > 0 (Target +1.2% | SL -0.6% | Exit on 45m Hist < 0)',
                 accent: '#60a5fa'
             }}
         ];
@@ -5119,9 +5129,10 @@ def generate_dashboard(symbols):
                 edgeScannerRows = [];
             }}
 
-            // Check for brand-new live BUY/SELL tickets during 30s auto-refresh
+            // Check for brand-new live BUY/SELL entry or EXIT tickets during 30s auto-refresh
             const latestDate = edgeScannerRows.length ? (edgeScannerRows[0][0] || '').slice(0, 10) : '';
             const newTickets = [];
+            const newExits = [];
             for (const r of edgeScannerRows) {{
                 const ticketKey = r[0] + '|' + r[1] + '|' + r[2];
                 if (!seenEdgeTickets.has(ticketKey)) {{
@@ -5130,18 +5141,33 @@ def generate_dashboard(symbols):
                         newTickets.push(r);
                     }}
                 }}
+                if (r[9] === 'EXIT_SIGNAL' && !seenEdgeExits.has(ticketKey)) {{
+                    seenEdgeExits.add(ticketKey);
+                    if (edgeTicketsPrimed && r[0].slice(0, 10) === latestDate) {{
+                        newExits.push(r);
+                    }}
+                }}
             }}
             edgeTicketsPrimed = true;
 
+            const soundCb = document.getElementById('inp-edge-sound');
             if (newTickets.length > 0) {{
                 const newest = newTickets[0];
-                const soundCb = document.getElementById('inp-edge-sound');
                 if (soundCb && soundCb.checked && typeof playAudioPattern === 'function') {{
                     playAudioPattern('tada');
                 }}
                 if (typeof showToast === 'function') {{
                     const pStr = newest[4] !== null ? '₹' + newest[4].toFixed(2) : '';
                     showToast(`⚡ ${{newest[3]}} SIGNAL: ${{newest[1]}} @ ${{pStr}} (${{newest[2]}})`, false);
+                }}
+            }} else if (newExits.length > 0) {{
+                const ex = newExits[0];
+                if (soundCb && soundCb.checked && typeof playAudioPattern === 'function') {{
+                    playAudioPattern('bell');
+                }}
+                if (typeof showToast === 'function') {{
+                    const exLabel = ex[3] === 'SELL' ? 'EXIT SHORT' : 'EXIT LONG';
+                    showToast(`🚪 ${{exLabel}}: ${{ex[1]}} @ ${{ex[10] || ''}} (${{ex[8] >= 0 ? '+' : ''}}${{ex[8] !== null ? ex[8].toFixed(2) : '0'}}%)`, false);
                 }}
             }}
             return edgeScannerRows;
@@ -5247,6 +5273,7 @@ def generate_dashboard(symbols):
             const sellCount = rows.filter(r => r[3] === 'SELL').length;
             const activeCount = rows.filter(r => r[9] === 'ACTIVE').length;
             const tpCount = rows.filter(r => r[9] === 'TP_HIT').length;
+            const exitCount = rows.filter(r => r[9] === 'EXIT_SIGNAL').length;
             const slCount = rows.filter(r => r[9] === 'SL_HIT').length;
 
             const simRows = rows.filter(r => r[8] !== null && r[8] !== undefined);
@@ -5265,7 +5292,7 @@ def generate_dashboard(symbols):
             const avgMae = maeVals.length > 0 ? maeVals.reduce((a, b) => a + b, 0) / maeVals.length : null;
 
             return {{
-                total: rows.length, buyCount, sellCount, activeCount, tpCount, slCount,
+                total: rows.length, buyCount, sellCount, activeCount, tpCount, exitCount, slCount,
                 winPct, grossWin, grossLoss, netRet, avgRet, pf, avgMfe, avgMae
             }};
         }}
@@ -5291,13 +5318,17 @@ def generate_dashboard(symbols):
                 let stLabel = simState || 'ACTIVE';
                 let stColor = '#3b82f6';
                 if (simState === 'TP_HIT') {{
-                    stLabel = `✅ TP @ ${{hitTime || ''}}`;
+                    stLabel = `✅ BOOK TP @ ${{hitTime || ''}}`;
                     stColor = '#10b981';
+                }} else if (simState === 'EXIT_SIGNAL') {{
+                    const exSide = isSell ? 'EXIT SHORT' : 'EXIT LONG';
+                    stLabel = `🚪 ${{exSide}} @ ${{hitTime || ''}}`;
+                    stColor = '#f59e0b';
                 }} else if (simState === 'SL_HIT') {{
-                    stLabel = `🛑 SL @ ${{hitTime || ''}}`;
+                    stLabel = `🛑 CUT SL @ ${{hitTime || ''}}`;
                     stColor = '#ef4444';
                 }} else if (simState === 'ACTIVE') {{
-                    stLabel = hitTime ? `🔵 ACTIVE @ ${{hitTime}}` : '🔵 ACTIVE';
+                    stLabel = hitTime ? `🔵 HOLD @ ${{hitTime}}` : '🔵 HOLD';
                     stColor = '#60a5fa';
                 }} else {{
                     stLabel = hitTime ? `⏱️ EOD @ ${{hitTime}}` : '⏱️ EOD EXIT';
@@ -5393,7 +5424,7 @@ def generate_dashboard(symbols):
 
             if (tot.winPct !== null) {{
                 document.getElementById('edge-kpi-win').textContent = tot.winPct.toFixed(1) + '%';
-                document.getElementById('edge-kpi-win-sub').textContent = `TP: ${{tot.tpCount}} | SL: ${{tot.slCount}}`;
+                document.getElementById('edge-kpi-win-sub').textContent = `TP: ${{tot.tpCount}} | Exit: ${{tot.exitCount}} | SL: ${{tot.slCount}}`;
                 document.getElementById('edge-kpi-pf').textContent = tot.pf.toFixed(2);
                 document.getElementById('edge-kpi-pf').style.color = tot.pf >= 1.5 ? '#10b981' : tot.pf >= 1.0 ? '#fbbf24' : '#ef4444';
                 document.getElementById('edge-kpi-pf-sub').textContent = `+${{tot.grossWin.toFixed(1)}}% / -${{tot.grossLoss.toFixed(1)}}%`;
@@ -5435,7 +5466,7 @@ def generate_dashboard(symbols):
                             <div style="font-size: 12px; color: var(--text-muted);">${{app.rule}} &bull; <strong style="color:#cbd5e1;">${{countCap}}</strong> (${{st.activeCount}} Active)</div>
                         </div>
                         <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; font-weight: bold;">
-                            <span style="background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); padding: 4px 10px; border-radius: 6px; color: #fff;">${{winBadge}} (TP ${{st.tpCount}} / SL ${{st.slCount}})</span>
+                            <span style="background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); padding: 4px 10px; border-radius: 6px; color: #fff;">${{winBadge}} (TP ${{st.tpCount}} / Exit ${{st.exitCount}} / SL ${{st.slCount}})</span>
                             <span style="background: ${{pfColor}}18; border: 1px solid ${{pfColor}}40; padding: 4px 10px; border-radius: 6px; color: ${{pfColor}};">${{pfBadge}}</span>
                             <span style="background: ${{netColor}}18; border: 1px solid ${{netColor}}40; padding: 4px 10px; border-radius: 6px; color: ${{netColor}};">Net: ${{netBadge}}</span>
                         </div>
@@ -5451,7 +5482,7 @@ def generate_dashboard(symbols):
                                     <th>Target ₹</th>
                                     <th>Stop Loss ₹</th>
                                     <th>Live / Exit ₹</th>
-                                    <th>Status</th>
+                                    <th>Exit Signal &amp; Time</th>
                                     <th>Trade P&amp;L</th>
                                     <th>Peak / DD</th>
                                     <th>Day %</th>
