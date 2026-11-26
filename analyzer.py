@@ -1469,6 +1469,7 @@ def generate_dashboard(symbols):
                 a.timestamp, a.symbol, a.alert_type, a.price, a.day_change,
                 a.macd_hist_45, a.macd_hist_day, a.volume, a.average_volume,
                 a.futures_oi_change_pct, a.rsi_day,
+                a.histogram, a.macd_day, a.pcr,
                 r.eod_price, r.pct_change, r.status
             FROM alerts_triggered a
             LEFT JOIN (
@@ -1487,6 +1488,8 @@ def generate_dashboard(symbols):
                      OR (a.day_change >= 0 AND a.day_change <= 1.0 AND a.macd_hist_45 > 0 AND a.macd_hist_day > 0 AND a.rsi_day > 60)
                      OR (substr(a.timestamp, 12, 5) <= '13:30' AND a.average_volume > 0 AND (a.volume / a.average_volume) * 100.0 > 150.0)
                      OR (a.day_change > 0.5 AND a.macd_hist_45 > 0 AND a.rsi_day > 55 AND a.average_volume > 0 AND ((a.volume / a.average_volume) * 100.0) / MAX(0.05, MIN(1.0, ((CAST(substr(a.timestamp,12,2) AS REAL) * 60.0 + CAST(substr(a.timestamp,15,2) AS REAL)) - 555.0) / 375.0)) > 250.0)
+                     OR (a.price > 0 AND (a.macd_hist_45 / a.price) * 100.0 > 0.15 AND (a.histogram / a.price) * 100.0 > 0.08 AND a.day_change <= 2.5 AND a.rsi_day > 55)
+                     OR (a.price > 0 AND (a.macd_hist_45 / a.price) * 100.0 > 0.10 AND a.macd_day > 0 AND a.macd_hist_day > 0 AND a.pcr >= 0.70 AND a.day_change <= 2.5)
                  ))
                 OR (a.alert_type = 'BEARISH_CROSSOVER' AND a.day_change < 0 AND a.macd_hist_45 > 0)
             )
@@ -1541,11 +1544,14 @@ def generate_dashboard(symbols):
             return round(exit_px, 2), round(hit_ret, 2), hit_state, hit_time, round(mfe, 2), round(mae, 2)
 
         for erow in cursor.fetchall():
-            e_ts, e_sym, e_at, e_p, e_dc, e_h45, e_hd, e_vol, e_avgv, e_oi, e_rd, e_ep, e_ret, e_st = erow
+            e_ts, e_sym, e_at, e_p, e_dc, e_h45, e_hd, e_vol, e_avgv, e_oi, e_rd, e_h15, e_mday, e_pcr, e_ep, e_ret, e_st = erow
             e_vr = round((e_vol / e_avgv) * 100.0, 1) if (e_vol is not None and e_avgv and e_avgv > 0) else None
             dt_str = e_ts[:10] if e_ts else ""
             hhmm_str = e_ts[11:16] if e_ts and len(e_ts) >= 16 else ""
             clean_sym = e_sym.replace("NSE:", "") if e_sym else ""
+
+            hist45_pct = (e_h45 / e_p * 100.0) if (e_h45 is not None and e_p and e_p > 0) else None
+            hist15_pct = (e_h15 / e_p * 100.0) if (e_h15 is not None and e_p and e_p > 0) else None
 
             vol_pace = None
             if e_vr is not None and len(hhmm_str) == 5:
@@ -1600,6 +1606,23 @@ def generate_dashboard(symbols):
                 and e_rd is not None and e_rd > 60.0
             ):
                 matched_setups.append(("BUY_QUIET_GREEN_COIL", "BUY", 1.5, 0.75))
+            if (
+                e_at in edge_bull_types
+                and hist45_pct is not None and hist45_pct > 0.15
+                and hist15_pct is not None and hist15_pct > 0.08
+                and e_dc is not None and e_dc <= 2.5
+                and e_rd is not None and e_rd > 55.0
+            ):
+                matched_setups.append(("BUY_DUAL_NORM_IMPULSE", "BUY", 2.0, 1.0))
+            if (
+                e_at in edge_bull_types
+                and hist45_pct is not None and hist45_pct > 0.10
+                and e_mday is not None and e_mday > 0
+                and e_hd is not None and e_hd > 0
+                and e_pcr is not None and e_pcr >= 0.70
+                and e_dc is not None and e_dc <= 2.5
+            ):
+                matched_setups.append(("BUY_TRIPLE_CROWN_PCR", "BUY", 2.0, 1.0))
 
             for setup_code, side, tp_pct, sl_pct in matched_setups:
                 lat_px, sim_ret, sim_state, hit_time, mfe, mae = sim_intraday_trade(
@@ -3316,7 +3339,7 @@ def generate_dashboard(symbols):
                     <div>
                         <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Live BUY / SELL Trade Desk</h2>
                         <div style="font-size: 12px; color: var(--text-muted);">
-                            All 8 profitable BUY &amp; SELL approaches are shown vertically below with exact Entry, Target, Stop-Loss, Exit Signal, and live 30s status. Filters below apply across all sections.
+                            All 10 profitable BUY &amp; SELL approaches are shown vertically below with exact Entry, Target, Stop-Loss, Exit Signal, and live 30s status. Filters below apply across all sections.
                         </div>
                     </div>
                     <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
@@ -5140,50 +5163,62 @@ def generate_dashboard(symbols):
             {{
                 code: 'BUY_DIP_45M',
                 title: '🟢 Approach 1: BUY — Dip into 45M (+Daily) Uptrend',
-                rule: 'Bullish Alert + Day Chg < 0% + 45m Hist > 0 (Target +2.0%/+1.5% | SL -1.0%/-0.75% | Exit on 45m Hist < 0)',
+                rule: 'Bullish Alert + Day Chg &lt; 0% + 45m Hist &gt; 0 (Target +2.0%/+1.5% | SL -1.0%/-0.75% | Exit on 45m Hist &lt; 0)',
                 accent: '#10b981'
             }},
             {{
                 code: 'BUY_EARLY_VOL',
-                title: '⚡ Approach 2: BUY — Early Volume Breakout (< 13:30 IST)',
-                rule: 'Bullish Alert before 13:30 + Vol Ratio > 150% (Target +1.0% | SL -0.5% | Exit if 45m Hist flips < 0)',
+                title: '⚡ Approach 2: BUY — Early Volume Breakout (&lt; 13:30 IST)',
+                rule: 'Bullish Alert before 13:30 + Vol Ratio &gt; 150% (Target +1.0% | SL -0.5% | Exit if 45m Hist flips &lt; 0)',
                 accent: '#fbbf24'
             }},
             {{
                 code: 'SELL_FAKE_BOUNCE',
                 title: '🔴 Approach 3: SELL (Short) — Fade Fake Green Rally',
-                rule: 'Bullish Alert + Day Chg > +1.0% + 45m Hist < 0 (Target +1.2% drop | SL -0.6% rise | Exit on 45m Hist > 0)',
+                rule: 'Bullish Alert + Day Chg &gt; +1.0% + 45m Hist &lt; 0 (Target +1.2% drop | SL -0.6% rise | Exit on 45m Hist &gt; 0)',
                 accent: '#ef4444'
             }},
             {{
                 code: 'BUY_FLIP_BEARCROSS',
                 title: '🔄 Approach 4: BUY — Bear-Trap Shakeout (Flip Bearish Crossover)',
-                rule: 'BEARISH_CROSSOVER + Day Chg < 0% + 45m Hist > 0 (Target +1.2% | SL -0.6% | Exit on 45m Hist < 0)',
+                rule: 'BEARISH_CROSSOVER + Day Chg &lt; 0% + 45m Hist &gt; 0 (Target +1.2% | SL -0.6% | Exit on 45m Hist &lt; 0)',
                 accent: '#60a5fa'
             }},
             {{
                 code: 'BUY_GAP_LONG_BUILDUP',
-                title: '🚀 Approach 5: BUY — Gap & Go Long Buildup (PRESTIGE / MCX / INFY)',
-                rule: 'Bullish Alert + Day Chg > +1.0% + 45m Hist > 0 + Fut OI Δ >= +2.0% + Daily RSI > 55 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                title: '🚀 Approach 5: BUY — Gap &amp; Go Long Buildup (PRESTIGE / MCX / INFY)',
+                rule: 'Bullish Alert + Day Chg &gt; +1.0% + 45m Hist &gt; 0 + Fut OI &Delta; &ge; +2.0% + Daily RSI &gt; 55 (Target +1.5% | SL -0.75% | Exit on 45m Hist &lt; 0)',
                 accent: '#a78bfa'
             }},
             {{
                 code: 'BUY_VOL_PACE',
                 title: '🔥 Approach 6: BUY — Morning Volume-Pace Breakout (BSE / WIPRO / INFY)',
-                rule: 'Bullish Alert + Time-Adjusted Vol Pace > 250% + Day Chg > +0.5% + 45m Hist > 0 + Daily RSI > 55 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                rule: 'Bullish Alert + Time-Adjusted Vol Pace &gt; 250% + Day Chg &gt; +0.5% + 45m Hist &gt; 0 + Daily RSI &gt; 55 (Target +1.5% | SL -0.75% | Exit on 45m Hist &lt; 0)',
                 accent: '#f97316'
             }},
             {{
                 code: 'BUY_SHORT_COVER',
                 title: '🧲 Approach 7: BUY — Short-Covering Squeeze in Uptrend (KFINTECH / ANGELONE / HDFCBANK)',
-                rule: 'Bullish Alert + Day Chg > +0.5% + 45m Hist > 0 + Fut OI Δ <= -1.0% + Daily RSI > 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                rule: 'Bullish Alert + Day Chg &gt; +0.5% + 45m Hist &gt; 0 + Fut OI &Delta; &le; -1.0% + Daily RSI &gt; 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist &lt; 0)',
                 accent: '#06b6d4'
             }},
             {{
                 code: 'BUY_QUIET_GREEN_COIL',
                 title: '💎 Approach 8: BUY — Quiet Green Uptrend Coil (GODREJPROP / NAVINFLUOR)',
-                rule: 'Bullish Alert + Day Chg 0% to +1.0% + 45m Hist > 0 + Daily Hist > 0 + Daily RSI > 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist < 0)',
+                rule: 'Bullish Alert + Day Chg 0% to +1.0% + 45m Hist &gt; 0 + Daily Hist &gt; 0 + Daily RSI &gt; 60 (Target +1.5% | SL -0.75% | Exit on 45m Hist &lt; 0)',
                 accent: '#ec4899'
+            }},
+            {{
+                code: 'BUY_DUAL_NORM_IMPULSE',
+                title: '⚡ Approach 9: BUY — Dual-Normalized Impulse (3%+ Runner Detector)',
+                rule: 'Bullish Alert + 45m Hist/Price &gt; 0.15% + 15m Hist/Price &gt; 0.08% + Day Chg &le; +2.5% + Daily RSI &gt; 55 (Target +2.0% | SL -1.0% | Exit on 45m Hist &lt; 0)',
+                accent: '#14b8a6'
+            }},
+            {{
+                code: 'BUY_TRIPLE_CROWN_PCR',
+                title: '👑 Approach 10: BUY — Normalized Triple-Crown + Option PCR (PF 6.28)',
+                rule: 'Bullish Alert + 45m Hist/Price &gt; 0.10% + Daily MACD &gt; 0 + Daily Hist &gt; 0 + PCR &ge; 0.70 + Day Chg &le; +2.5% (Target +2.0% | SL -1.0% | Exit on 45m Hist &lt; 0)',
+                accent: '#eab308'
             }}
         ];
 
