@@ -1414,6 +1414,7 @@ def generate_dashboard(symbols):
     
     # Fetch latest 2 records for all symbols to evaluate trends
     latest_snapshot = []
+    multiday_accum_status = {}
     for symbol in symbols:
         cursor.execute("""
             SELECT timestamp, price, macd_line, signal_line, histogram, rsi, volume, average_volume, total_ce_oi, total_pe_oi, pcr, futures_oi, futures_oi_change_pct, day_change, rsi_30, rsi_60, macd_day, macd_signal_day, macd_hist_day, rsi_day, macd_45, macd_signal_45, macd_hist_45
@@ -1425,6 +1426,9 @@ def generate_dashboard(symbols):
         rows = cursor.fetchall()
         if rows:
             latest_snapshot.append((symbol, rows))
+            lat_time = rows[0][0]
+            has_accum, accum_msg = check_multiday_accumulation(symbol, lat_time, conn)
+            multiday_accum_status[symbol] = (has_accum, accum_msg)
             
     # Fetch EOD retrospectives from database
     retros_rows = []
@@ -1440,6 +1444,52 @@ def generate_dashboard(symbols):
     except Exception as e:
         print(f"Error loading retrospectives: {e}")
              
+    # Fetch alerts + EOD retrospectives across all dates for Edge Scanner tab
+    edge_alerts_data = []
+    try:
+        cursor.execute("""
+            SELECT
+                a.timestamp, a.symbol, a.alert_type, a.price, a.day_change,
+                a.macd_line, a.macd_hist_45, a.macd_hist_day,
+                a.rsi, a.rsi_day, a.volume, a.average_volume, a.pcr, a.futures_oi_change_pct,
+                r.eod_price, r.pct_change, r.status
+            FROM alerts_triggered a
+            LEFT JOIN (
+                SELECT symbol, alert_timestamp, alert_type,
+                       MAX(eod_price) as eod_price, MAX(pct_change) as pct_change, MAX(status) as status
+                FROM alert_retrospectives
+                GROUP BY symbol, alert_timestamp, alert_type
+            ) r ON a.symbol = r.symbol AND a.timestamp = r.alert_timestamp AND a.alert_type = r.alert_type
+            WHERE a.alert_type != 'BEARISH_CROSSOVER'
+            GROUP BY a.symbol, a.timestamp, a.alert_type
+            ORDER BY a.timestamp DESC
+            LIMIT 25000
+        """)
+        for erow in cursor.fetchall():
+            e_ts, e_sym, e_at, e_p, e_dc, e_m15, e_h45, e_hd, e_r15, e_rd, e_vol, e_avgv, e_pcr, e_oi, e_ep, e_ret, e_st = erow
+            e_vr = round((e_vol / e_avgv) * 100.0, 1) if (e_vol is not None and e_avgv and e_avgv > 0) else None
+            edge_alerts_data.append([
+                e_ts,
+                e_sym.replace("NSE:", "") if e_sym else "",
+                e_at,
+                round(e_p, 2) if e_p is not None else None,
+                round(e_dc, 3) if e_dc is not None else None,
+                round(e_m15, 3) if e_m15 is not None else None,
+                round(e_h45, 3) if e_h45 is not None else None,
+                round(e_hd, 3) if e_hd is not None else None,
+                round(e_r15, 1) if e_r15 is not None else None,
+                round(e_rd, 1) if e_rd is not None else None,
+                e_vr,
+                round(e_pcr, 2) if e_pcr is not None else None,
+                round(e_oi, 2) if e_oi is not None else None,
+                round(e_ep, 2) if e_ep is not None else None,
+                round(e_ret, 2) if e_ret is not None else None,
+                e_st
+            ])
+    except Exception as e_edge:
+        print(f"Error loading edge scanner alerts: {e_edge}")
+    edge_alerts_json_str = json.dumps(edge_alerts_data, separators=(',', ':'))
+
     conn.close()
     
     # Run AI Optimizer analysis
@@ -2050,14 +2100,15 @@ def generate_dashboard(symbols):
             setup_type = ""
             setup_color = ""
             
-            if is_tight:
+            has_accum, accum_msg = multiday_accum_status.get(sym, (False, ""))
+            if is_tight and has_accum:
                 if is_bull_vdu and is_daily_bullish:
                     is_next_day = True
-                    setup_type = "🟢 Bullish Coiling (VDU + Support)"
+                    setup_type = "🟢 Multiday Bullish Coiling"
                     setup_color = "#10b981"
                 elif is_bear_vdu and is_daily_bearish:
                     is_next_day = True
-                    setup_type = "🔴 Bearish Coiling (VDU + Resistance)"
+                    setup_type = "🔴 Multiday Bearish Coiling"
                     setup_color = "#ef4444"
                     
             if is_next_day:
@@ -2069,14 +2120,15 @@ def generate_dashboard(symbols):
                 
                 next_day_candidate_rows += f"""
                 <tr>
-                    <td style="font-weight: bold; color: #fff;">{sym}</td>
-                    <td>₹{s_price:.2f}</td>
-                    <td style="font-weight: bold; color: {setup_color};">{setup_type}</td>
-                    <td style="font-weight: bold; color: #60a5fa;">{ratio:.1f}%</td>
-                    <td style="font-weight: bold; color: {setup_color};">{macd_hist_day_str}</td>
-                    <td>{pcr_val_str}</td>
-                    <td style="font-weight: bold; color: {oi_color};">{oi_chg_str}</td>
-                    <td>{rsi_day_str}</td>
+                    <td class="col-coil-symbol" style="font-weight: bold; color: #fff;">{sym}</td>
+                    <td class="col-coil-price">₹{s_price:.2f}</td>
+                    <td class="col-coil-setup" style="font-weight: bold; color: {setup_color};">{setup_type}</td>
+                    <td class="col-coil-ratio" style="font-weight: bold; color: #60a5fa;">{ratio:.1f}%</td>
+                    <td class="col-coil-macd" style="font-weight: bold; color: {setup_color};">{macd_hist_day_str}</td>
+                    <td class="col-coil-pcr">{pcr_val_str}</td>
+                    <td class="col-coil-oi" style="font-weight: bold; color: {oi_color};">{oi_chg_str}</td>
+                    <td class="col-coil-rsi">{rsi_day_str}</td>
+                    <td class="col-coil-details" style="color: var(--text-muted); font-size: 11px;">{accum_msg}</td>
                 </tr>
                 """
                 next_day_count += 1
@@ -2570,6 +2622,7 @@ def generate_dashboard(symbols):
         <button id="btn-tab-dryup" class="tab-btn" onclick="switchTab('dryup')">💧 Volume Dry-up</button>
         <button id="btn-tab-buildup" class="tab-btn" onclick="switchTab('buildup')">🚀 Volume Radar</button>
         <button id="btn-tab-focus" class="tab-btn" onclick="switchTab('focus')">⭐ Focus Panel</button>
+        <button id="btn-tab-edge" class="tab-btn" onclick="switchTab('edge')">🎯 Edge Scanner</button>
         <button id="btn-tab-retro" class="tab-btn" onclick="switchTab('retro')">🔍 EOD Retrospection</button>
         <button id="btn-tab-ai" class="tab-btn" onclick="switchTab('ai')">🤖 AI Optimizer</button>
         <button id="btn-tab-logs" class="tab-btn" onclick="switchTab('logs')">📝 System Logs</button>
@@ -2712,7 +2765,7 @@ def generate_dashboard(symbols):
                     Stocks exhibiting extreme price compression (Daily Range &le; 1.5%) and decoupled volume dry-up (Bullish &le; 30%, Bearish &le; 60%) alongside daily trend support/resistance. Review near market close (3:15 PM) for next-day breakout entries.
                 </div>
                 <div class="table-wrap">
-                    <table style="width: 100%; border-collapse: collapse; text-align: left;">
+                    <table id="coiling-table" style="width: 100%; border-collapse: collapse; text-align: left;">
                         <thead>
                             <tr style="border-bottom: 1px solid var(--border);">
                                 <th style="padding: 8px;">Symbol</th>
@@ -2723,10 +2776,22 @@ def generate_dashboard(symbols):
                                 <th style="padding: 8px;">Option PCR</th>
                                 <th style="padding: 8px;">Futures OI &Delta;%</th>
                                 <th style="padding: 8px;">Daily RSI</th>
+                                <th style="padding: 8px;">Accumulation Details</th>
+                            </tr>
+                            <tr class="filter-row">
+                                <td class="col-coil-symbol"><input type="text" id="flt-coil-symbol" oninput="applyAllCoilingFilters()" placeholder="Filter symbol..."></td>
+                                <td class="col-coil-price"><input type="text" id="flt-coil-price" oninput="applyAllCoilingFilters()" placeholder="e.g. >1000"></td>
+                                <td class="col-coil-setup"><input type="text" id="flt-coil-setup" oninput="applyAllCoilingFilters()" placeholder="Filter setup..."></td>
+                                <td class="col-coil-ratio"><input type="text" id="flt-coil-ratio" oninput="applyAllCoilingFilters()" placeholder="e.g. <30"></td>
+                                <td class="col-coil-macd"><input type="text" id="flt-coil-macd" oninput="applyAllCoilingFilters()" placeholder="e.g. >0"></td>
+                                <td class="col-coil-pcr"><input type="text" id="flt-coil-pcr" oninput="applyAllCoilingFilters()" placeholder="e.g. >0.8"></td>
+                                <td class="col-coil-oi"><input type="text" id="flt-coil-oi" oninput="applyAllCoilingFilters()" placeholder="e.g. >1%"></td>
+                                <td class="col-coil-rsi"><input type="text" id="flt-coil-rsi" oninput="applyAllCoilingFilters()" placeholder="e.g. >50"></td>
+                                <td class="col-coil-details"><input type="text" id="flt-coil-details" oninput="applyAllCoilingFilters()" placeholder="Filter details..."></td>
                             </tr>
                         </thead>
-                        <tbody>
-                            {next_day_candidate_rows if next_day_candidate_rows else '<tr><td colspan="8" style="text-align: center; padding: 24px; color: var(--text-muted);">No coiling next-day setups detected yet (Setups require tight day range and decoupled volume dry-up).</td></tr>'}
+                        <tbody id="coiling-table-body">
+                            {next_day_candidate_rows if next_day_candidate_rows else '<tr><td colspan="9" style="text-align: center; padding: 24px; color: var(--text-muted);">No coiling next-day setups detected yet (Setups require tight day range and decoupled volume dry-up).</td></tr>'}
                         </tbody>
                     </table>
                 </div>
@@ -3070,6 +3135,182 @@ def generate_dashboard(symbols):
         </div>
     </div>
 
+    <!-- Tab: Edge Scanner (Data-Mined High-Probability Filters) -->
+    <div id="tab-edge" class="tab-content">
+        <div class="container">
+            <!-- Live KPI Summary Row -->
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 16px; margin-bottom: 20px;">
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Matching Signals</span>
+                    <div id="edge-kpi-count" style="font-size: 22px; font-weight: 800; color: #fff; font-family: 'Outfit', sans-serif; margin-top: 4px;">0</div>
+                    <div id="edge-kpi-syms" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">0 symbols</div>
+                </div>
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Strict Win (&ge; +0.8%)</span>
+                    <div id="edge-kpi-win" style="font-size: 22px; font-weight: 800; color: #10b981; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
+                    <div id="edge-kpi-win-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">0 / 0 evaluated</div>
+                </div>
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Win Rate (ex-Neutral)</span>
+                    <div id="edge-kpi-exn" style="font-size: 22px; font-weight: 800; color: #60a5fa; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
+                    <div id="edge-kpi-fail-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Fail: —</div>
+                </div>
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Closed Green (&gt; 0%)</span>
+                    <div id="edge-kpi-pos" style="font-size: 22px; font-weight: 800; color: #34d399; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
+                    <div id="edge-kpi-pos-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">0 / 0 evaluated</div>
+                </div>
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Avg / Med EOD Return</span>
+                    <div id="edge-kpi-ret" style="font-size: 20px; font-weight: 800; color: #fbbf24; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
+                    <div id="edge-kpi-med" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Median: —</div>
+                </div>
+            </div>
+
+            <!-- Edge Filter Controls Card -->
+            <div class="card" style="margin-bottom: 20px;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
+                    <div>
+                        <h2 style="margin-bottom: 4px;">🎯 Edge Scanner (Data-Mined Probability Filters)</h2>
+                        <div style="font-size: 12px; color: var(--text-muted);">
+                            Screens historical and live alerts across all stored dates using empirically mined momentum, pullback, and early-volume edges.
+                        </div>
+                    </div>
+                    <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Defaults</button>
+                </div>
+
+                <!-- Primary Row: Preset + Date Filter + Symbol + Sort -->
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; margin-bottom: 14px; align-items: end;">
+                    <div class="form-group" style="margin-bottom: 0; grid-column: span 2;">
+                        <label for="inp-edge-preset">🏆 Mined Edge Preset</label>
+                        <select id="inp-edge-preset" onchange="applyEdgePreset()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="PULLBACK_45M_DAILY" selected>🟢 Pullback in 45M+Daily Uptrend (Day Chg &lt; 0% | 45m Hist &gt; 0 | Daily Hist &gt; 0) — 39.9% Win / 80.3% ex-N</option>
+                            <option value="PULLBACK_45M">🟢 Pullback in 45M Uptrend (Day Chg &lt; 0% | 45m Hist &gt; 0) — 38.4% Win / 80.2% ex-N</option>
+                            <option value="EARLY_VOL_SURGE">⚡ Early Volume Surge (Before 13:30 | Vol Ratio &gt; 150%) — 43.9% Win / +0.722% Avg</option>
+                            <option value="SHORT_COVERING">🔥 Short-Covering Momentum (Fut OI &Delta; &lt; -1% | 45m Hist &gt; 0 | Daily RSI &gt; 55) — 38.7% Win</option>
+                            <option value="BULLISH_DRYUP">💧 Bullish Volume Dry-up (VDU | 45m Hist &gt; 0 | Daily RSI &gt; 55) — 31.6% Bullish BO (3.6:1)</option>
+                            <option value="MACD15_VOL100">📊 MACD(15m) &gt; 15 &amp; Vol Ratio &gt; 100% — 71.2% Closed Green</option>
+                            <option value="ALL_CUSTOM">🛠️ Custom / All Bullish + VDU</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-date">📅 Filter by Date</label>
+                        <select id="inp-edge-date" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="ALL">All Dates</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-symbol">🔎 Symbol</label>
+                        <input type="text" id="inp-edge-symbol" placeholder="e.g. MARUTI" oninput="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-sort">↕️ Sort By</label>
+                        <select id="inp-edge-sort" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="time_desc" selected>Time (Newest First)</option>
+                            <option value="time_asc">Time (Oldest First)</option>
+                            <option value="ret_desc">EOD Return (High &rarr; Low)</option>
+                            <option value="vr_desc">Vol Ratio (High &rarr; Low)</option>
+                            <option value="h45_desc">45m Hist (High &rarr; Low)</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Fine-Tune Thresholds Row -->
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: 12px; margin-bottom: 12px;">
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-scope">🔔 Signal Scope</label>
+                        <select id="inp-edge-scope" onchange="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                            <option value="BULLISH" selected>Bullish Signals</option>
+                            <option value="VOLUME_DRYUP">Volume Dry-up</option>
+                            <option value="ALL">Bullish + Dry-up</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-max-time">⏰ Max Time</label>
+                        <input type="text" id="inp-edge-max-time" placeholder="e.g. 13:30" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-min-dc">📉 Min Day %</label>
+                        <input type="number" id="inp-edge-min-dc" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-max-dc">📈 Max Day %</label>
+                        <input type="number" id="inp-edge-max-dc" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-min-h45">📊 Min 45m Hist</label>
+                        <input type="number" id="inp-edge-min-h45" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-min-hd">📅 Min Daily Hist</label>
+                        <input type="number" id="inp-edge-min-hd" step="0.1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-min-rd">💪 Min Daily RSI</label>
+                        <input type="number" id="inp-edge-min-rd" step="1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-min-vr">💧 Min Vol %</label>
+                        <input type="number" id="inp-edge-min-vr" step="10" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-min-m15">⚡ Min 15m MACD</label>
+                        <input type="number" id="inp-edge-min-m15" step="1" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-max-oi">🧲 Max Fut OI &Delta;%</label>
+                        <input type="number" id="inp-edge-max-oi" step="0.5" placeholder="Any" oninput="markEdgeCustom(); renderEdgeScanner()" style="width: 100%; padding: 7px 10px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                </div>
+
+                <!-- Toggles Row -->
+                <div style="display: flex; flex-wrap: wrap; gap: 20px; align-items: center; padding-top: 8px; border-top: 1px solid var(--border); font-size: 13px;">
+                    <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; color: #e2e8f0;">
+                        <input type="checkbox" id="inp-edge-dedup" checked onchange="renderEdgeScanner()" style="width: 16px; height: 16px; accent-color: var(--primary); cursor: pointer;">
+                        First matching signal per symbol &amp; day (Trade-level deduped)
+                    </label>
+                    <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; color: #e2e8f0;">
+                        <input type="checkbox" id="inp-edge-avoid-trap" checked onchange="renderEdgeScanner()" style="width: 16px; height: 16px; accent-color: #ef4444; cursor: pointer;">
+                        Exclude Trap (45m Hist &lt; 0 &amp; Day Chg &gt; +1.0%)
+                    </label>
+                </div>
+            </div>
+
+            <!-- Edge Results Table Card -->
+            <div class="card">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+                    <h2 style="margin-bottom: 0;">📋 Filtered Edge Signals</h2>
+                    <span id="edge-table-subtitle" style="font-size: 12px; color: var(--text-muted);">Showing 0 signals</span>
+                </div>
+                <div class="table-wrap" style="max-height: 580px;">
+                    <table id="edge-table">
+                        <thead>
+                            <tr>
+                                <th>Timestamp</th>
+                                <th>Symbol</th>
+                                <th>Signal Type</th>
+                                <th>Price</th>
+                                <th>Day Chg %</th>
+                                <th>15m MACD</th>
+                                <th>45m Hist</th>
+                                <th>Daily Hist</th>
+                                <th>Daily RSI</th>
+                                <th>Vol Ratio %</th>
+                                <th>Fut OI &Delta;%</th>
+                                <th>EOD Close</th>
+                                <th>EOD Return</th>
+                                <th>Outcome</th>
+                            </tr>
+                        </thead>
+                        <tbody id="edge-table-body">
+                            <!-- Populated dynamically via JS -->
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Tab 3: EOD Retrospection -->
     <div id="tab-retro" class="tab-content">
         <div class="container" style="max-width: 1100px; margin: 0 auto;">
@@ -3242,6 +3483,13 @@ def generate_dashboard(symbols):
                 document.getElementById('btn-tab-focus').classList.add('active');
                 document.getElementById('tab-focus').classList.add('active-content');
                 localStorage.setItem('activeTab', 'focus');
+            }} else if (tabName === 'edge') {{
+                document.getElementById('btn-tab-edge').classList.add('active');
+                document.getElementById('tab-edge').classList.add('active-content');
+                localStorage.setItem('activeTab', 'edge');
+                if (typeof renderEdgeScanner === 'function') {{
+                    renderEdgeScanner();
+                }}
             }} else if (tabName === 'retro') {{
                 document.getElementById('btn-tab-retro').classList.add('active');
                 document.getElementById('tab-retro').classList.add('active-content');
@@ -3311,6 +3559,7 @@ def generate_dashboard(symbols):
                     '#db-size-info',
                     '#last-updated-meta',
                     '#raw-alerts-json',
+                    '#edge-alerts-json',
                     '#system-logs-content'
                 ];
                 
@@ -3341,6 +3590,12 @@ def generate_dashboard(symbols):
                 if (typeof applyBuildupFilters === 'function') {{
                     applyBuildupFilters();
                 }}
+                if (typeof populateEdgeDates === 'function') {{
+                    populateEdgeDates();
+                }}
+                if (typeof renderEdgeScanner === 'function') {{
+                    renderEdgeScanner();
+                }}
                 
                 if (activeId) {{
                     const newActiveEl = document.getElementById(activeId);
@@ -3363,7 +3618,7 @@ def generate_dashboard(symbols):
 
         setInterval(() => {{
             const currentTab = localStorage.getItem('activeTab') || 'dashboard';
-            if (currentTab === 'dashboard' || currentTab === 'dryup' || currentTab === 'buildup') {{
+            if (currentTab === 'dashboard' || currentTab === 'dryup' || currentTab === 'buildup' || currentTab === 'edge') {{
                 updateDashboardSeamlessly();
             }}
         }}, 30000);
@@ -3577,14 +3832,52 @@ def generate_dashboard(symbols):
             }});
         }}
         
+        function applyAllCoilingFilters() {{
+            const filters = {{
+                symbol: document.getElementById('flt-coil-symbol').value,
+                price: document.getElementById('flt-coil-price').value,
+                setup: document.getElementById('flt-coil-setup').value,
+                ratio: document.getElementById('flt-coil-ratio').value,
+                macd: document.getElementById('flt-coil-macd').value,
+                pcr: document.getElementById('flt-coil-pcr').value,
+                oi: document.getElementById('flt-coil-oi').value,
+                rsi: document.getElementById('flt-coil-rsi').value,
+                details: document.getElementById('flt-coil-details').value
+            }};
+            
+            localStorage.setItem('macd_multi_filters_coiling', JSON.stringify(filters));
+            
+            const rows = document.querySelectorAll('#coiling-table-body tr');
+            rows.forEach(row => {{
+                if (row.querySelector('.col-coil-symbol')) {{
+                    const matchSymbol = row.querySelector('.col-coil-symbol').textContent.toLowerCase().includes(filters.symbol.toLowerCase().trim());
+                    const matchPrice = evaluateFilter(row.querySelector('.col-coil-price').textContent, filters.price);
+                    const matchSetup = row.querySelector('.col-coil-setup').textContent.toLowerCase().includes(filters.setup.toLowerCase().trim());
+                    const matchRatio = evaluateFilter(row.querySelector('.col-coil-ratio').textContent, filters.ratio);
+                    const matchMacd = evaluateFilter(row.querySelector('.col-coil-macd').textContent, filters.macd);
+                    const matchPcr = evaluateFilter(row.querySelector('.col-coil-pcr').textContent, filters.pcr);
+                    const matchOi = evaluateFilter(row.querySelector('.col-coil-oi').textContent, filters.oi);
+                    const matchRsi = evaluateFilter(row.querySelector('.col-coil-rsi').textContent, filters.rsi);
+                    const matchDetails = row.querySelector('.col-coil-details').textContent.toLowerCase().includes(filters.details.toLowerCase().trim());
+                    
+                    const matchesAll = matchSymbol && matchPrice && matchSetup && matchRatio && 
+                                       matchMacd && matchPcr && matchOi && matchRsi && matchDetails;
+                    row.style.display = matchesAll ? '' : 'none';
+                }}
+            }});
+        }}
+        
         function resetAllFilters() {{
             document.querySelectorAll('.filter-row input').forEach(input => input.value = '');
             localStorage.removeItem('macd_multi_filters_vol');
             localStorage.removeItem('macd_multi_filters_dryup');
+            localStorage.removeItem('macd_multi_filters_coiling');
             const rows1 = document.querySelectorAll('#snapshot-table-body tr');
             rows1.forEach(row => row.style.display = '');
             const rows2 = document.querySelectorAll('#dryup-table-body tr');
             rows2.forEach(row => row.style.display = '');
+            const rows3 = document.querySelectorAll('#coiling-table-body tr');
+            rows3.forEach(row => row.style.display = '');
         }}
         
         function restoreFilters() {{
@@ -3651,6 +3944,25 @@ def generate_dashboard(symbols):
                     applyAllDryupFilters();
                 }} catch(e) {{
                     console.error("Error restoring dryup filters:", e);
+                }}
+            }}
+            
+            const savedCoil = localStorage.getItem('macd_multi_filters_coiling');
+            if (savedCoil) {{
+                try {{
+                    const filters = JSON.parse(savedCoil);
+                    document.getElementById('flt-coil-symbol').value = filters.symbol || '';
+                    document.getElementById('flt-coil-price').value = filters.price || '';
+                    document.getElementById('flt-coil-setup').value = filters.setup || '';
+                    document.getElementById('flt-coil-ratio').value = filters.ratio || '';
+                    document.getElementById('flt-coil-macd').value = filters.macd || '';
+                    document.getElementById('flt-coil-pcr').value = filters.pcr || '';
+                    document.getElementById('flt-coil-oi').value = filters.oi || '';
+                    document.getElementById('flt-coil-rsi').value = filters.rsi || '';
+                    document.getElementById('flt-coil-details').value = filters.details || '';
+                    applyAllCoilingFilters();
+                }} catch(e) {{
+                    console.error("Error restoring coiling filters:", e);
                 }}
             }}
             
@@ -4737,14 +5049,327 @@ def generate_dashboard(symbols):
             }}
         }}
 
+        // ── Edge Scanner Tab Logic ──────────────────────────────────────────
+        let edgeScannerRows = [];
+        const EDGE_BULLISH_TYPES = new Set([
+            'BULLISH_CROSSOVER', 'MOMENTUM_START', 'MACD_INCREASE',
+            'HISTOGRAM_ACCELERATING', 'MULTIDAY_ACCUMULATION'
+        ]);
+
+        function parseEdgeAlerts() {{
+            const jsonEl = document.getElementById('edge-alerts-json');
+            if (!jsonEl || !jsonEl.textContent.trim()) return [];
+            try {{
+                edgeScannerRows = JSON.parse(jsonEl.textContent.trim());
+            }} catch (e) {{
+                console.error("Error parsing edge alerts JSON:", e);
+                edgeScannerRows = [];
+            }}
+            return edgeScannerRows;
+        }}
+
+        function populateEdgeDates() {{
+            const rows = parseEdgeAlerts();
+            const sel = document.getElementById('inp-edge-date');
+            if (!sel) return;
+
+            const savedDate = sel.value || localStorage.getItem('edge_filter_date') || 'ALL';
+            const dateCounts = {{}};
+            rows.forEach(r => {{
+                const d = (r[0] || '').slice(0, 10);
+                if (d) dateCounts[d] = (dateCounts[d] || 0) + 1;
+            }});
+            const dates = Object.keys(dateCounts).sort().reverse();
+
+            sel.innerHTML = `<option value="ALL">All Dates (${{dates.length}} days)</option>`;
+            dates.forEach((d, idx) => {{
+                const opt = document.createElement('option');
+                opt.value = d;
+                opt.textContent = idx === 0 ? `${{d}} (Latest)` : d;
+                sel.appendChild(opt);
+            }});
+
+            if (savedDate === 'ALL' || dates.includes(savedDate)) {{
+                sel.value = savedDate;
+            }} else {{
+                sel.value = 'ALL';
+            }}
+        }}
+
+        function markEdgeCustom() {{
+            const presetEl = document.getElementById('inp-edge-preset');
+            if (presetEl && presetEl.value !== 'ALL_CUSTOM') {{
+                presetEl.value = 'ALL_CUSTOM';
+            }}
+        }}
+
+        function clearEdgeThresholdInputs() {{
+            const ids = [
+                'inp-edge-max-time', 'inp-edge-min-dc', 'inp-edge-max-dc',
+                'inp-edge-min-h45', 'inp-edge-min-hd', 'inp-edge-min-rd',
+                'inp-edge-min-vr', 'inp-edge-min-m15', 'inp-edge-max-oi'
+            ];
+            ids.forEach(id => {{
+                const el = document.getElementById(id);
+                if (el) el.value = '';
+            }});
+        }}
+
+        function applyEdgePreset() {{
+            const preset = document.getElementById('inp-edge-preset').value;
+            clearEdgeThresholdInputs();
+            const scopeEl = document.getElementById('inp-edge-scope');
+            const trapEl = document.getElementById('inp-edge-avoid-trap');
+
+            if (preset === 'PULLBACK_45M_DAILY') {{
+                scopeEl.value = 'BULLISH';
+                document.getElementById('inp-edge-max-dc').value = '-0.001';
+                document.getElementById('inp-edge-min-h45').value = '0.001';
+                document.getElementById('inp-edge-min-hd').value = '0.001';
+                trapEl.checked = true;
+            }} else if (preset === 'PULLBACK_45M') {{
+                scopeEl.value = 'BULLISH';
+                document.getElementById('inp-edge-max-dc').value = '-0.001';
+                document.getElementById('inp-edge-min-h45').value = '0.001';
+                trapEl.checked = true;
+            }} else if (preset === 'EARLY_VOL_SURGE') {{
+                scopeEl.value = 'BULLISH';
+                document.getElementById('inp-edge-max-time').value = '13:30';
+                document.getElementById('inp-edge-min-vr').value = '150';
+                trapEl.checked = true;
+            }} else if (preset === 'SHORT_COVERING') {{
+                scopeEl.value = 'BULLISH';
+                document.getElementById('inp-edge-max-oi').value = '-1.0';
+                document.getElementById('inp-edge-min-h45').value = '0.001';
+                document.getElementById('inp-edge-min-rd').value = '55';
+                trapEl.checked = true;
+            }} else if (preset === 'BULLISH_DRYUP') {{
+                scopeEl.value = 'VOLUME_DRYUP';
+                document.getElementById('inp-edge-min-h45').value = '0.001';
+                document.getElementById('inp-edge-min-rd').value = '55';
+                trapEl.checked = false;
+            }} else if (preset === 'MACD15_VOL100') {{
+                scopeEl.value = 'BULLISH';
+                document.getElementById('inp-edge-min-m15').value = '15.01';
+                document.getElementById('inp-edge-min-vr').value = '100.1';
+                trapEl.checked = false;
+            }} else {{
+                scopeEl.value = 'ALL';
+            }}
+            localStorage.setItem('edge_filter_preset', preset);
+            renderEdgeScanner();
+        }}
+
+        function resetEdgeFilters() {{
+            document.getElementById('inp-edge-preset').value = 'PULLBACK_45M_DAILY';
+            document.getElementById('inp-edge-date').value = 'ALL';
+            document.getElementById('inp-edge-symbol').value = '';
+            document.getElementById('inp-edge-sort').value = 'time_desc';
+            document.getElementById('inp-edge-dedup').checked = true;
+            localStorage.removeItem('edge_filter_date');
+            localStorage.removeItem('edge_filter_preset');
+            applyEdgePreset();
+        }}
+
+        function parseOptionalFloat(id) {{
+            const el = document.getElementById(id);
+            if (!el) return null;
+            const raw = el.value.trim();
+            if (raw === '') return null;
+            const num = parseFloat(raw);
+            return isNaN(num) ? null : num;
+        }}
+
+        function renderEdgeScanner() {{
+            if (!edgeScannerRows.length) parseEdgeAlerts();
+            const tbody = document.getElementById('edge-table-body');
+            if (!tbody) return;
+
+            const dateFilter = document.getElementById('inp-edge-date').value || 'ALL';
+            localStorage.setItem('edge_filter_date', dateFilter);
+
+            const symFilter = (document.getElementById('inp-edge-symbol').value || '').trim().toUpperCase();
+            const sortBy = document.getElementById('inp-edge-sort').value || 'time_desc';
+            const scope = document.getElementById('inp-edge-scope').value || 'BULLISH';
+            const maxTime = (document.getElementById('inp-edge-max-time').value || '').trim();
+            const minDc = parseOptionalFloat('inp-edge-min-dc');
+            const maxDc = parseOptionalFloat('inp-edge-max-dc');
+            const minH45 = parseOptionalFloat('inp-edge-min-h45');
+            const minHd = parseOptionalFloat('inp-edge-min-hd');
+            const minRd = parseOptionalFloat('inp-edge-min-rd');
+            const minVr = parseOptionalFloat('inp-edge-min-vr');
+            const minM15 = parseOptionalFloat('inp-edge-min-m15');
+            const maxOi = parseOptionalFloat('inp-edge-max-oi');
+            const dedup = document.getElementById('inp-edge-dedup').checked;
+            const avoidTrap = document.getElementById('inp-edge-avoid-trap').checked;
+
+            let matches = edgeScannerRows.filter(r => {{
+                const ts = r[0] || '';
+                const sym = r[1] || '';
+                const at = r[2] || '';
+                const dc = r[4];
+                const m15 = r[5];
+                const h45 = r[6];
+                const hd = r[7];
+                const rd = r[9];
+                const vr = r[10];
+                const oi = r[12];
+
+                if (dateFilter !== 'ALL' && ts.slice(0, 10) !== dateFilter) return false;
+                if (symFilter && !sym.toUpperCase().includes(symFilter)) return false;
+
+                if (scope === 'BULLISH' && !EDGE_BULLISH_TYPES.has(at)) return false;
+                if (scope === 'VOLUME_DRYUP' && at !== 'VOLUME_DRYUP') return false;
+
+                if (maxTime && ts.slice(11, 16) > maxTime) return false;
+
+                if (minDc !== null && (dc === null || dc < minDc)) return false;
+                if (maxDc !== null && (dc === null || dc > maxDc)) return false;
+                if (minH45 !== null && (h45 === null || h45 < minH45)) return false;
+                if (minHd !== null && (hd === null || hd < minHd)) return false;
+                if (minRd !== null && (rd === null || rd < minRd)) return false;
+                if (minVr !== null && (vr === null || vr < minVr)) return false;
+                if (minM15 !== null && (m15 === null || m15 < minM15)) return false;
+                if (maxOi !== null && (oi === null || oi > maxOi)) return false;
+
+                if (avoidTrap && h45 !== null && h45 < 0 && dc !== null && dc > 1.0) return false;
+                return true;
+            }});
+
+            if (dedup) {{
+                // Chronological earliest signal per (date, symbol)
+                matches.sort((a, b) => a[0].localeCompare(b[0]));
+                const seen = new Set();
+                const deduped = [];
+                for (const r of matches) {{
+                    const key = r[0].slice(0, 10) + '|' + r[1];
+                    if (!seen.has(key)) {{
+                        seen.add(key);
+                        deduped.push(r);
+                    }}
+                }}
+                matches = deduped;
+            }}
+
+            // Compute live KPIs
+            const uniqueSyms = new Set(matches.map(r => r[1]));
+            const evalRows = matches.filter(r => r[15] !== null && r[15] !== undefined);
+            const wins = evalRows.filter(r => r[15] === 'SUCCESS').length;
+            const fails = evalRows.filter(r => r[15] === 'FAILED').length;
+            const posRows = evalRows.filter(r => r[14] !== null && r[14] > 0).length;
+            const rets = evalRows.map(r => r[14]).filter(v => v !== null && v !== undefined).sort((a, b) => a - b);
+
+            document.getElementById('edge-kpi-count').textContent = matches.length;
+            document.getElementById('edge-kpi-syms').textContent = `${{uniqueSyms.size}} unique symbols`;
+
+            if (evalRows.length > 0) {{
+                const winPct = (wins / evalRows.length) * 100;
+                const failPct = (fails / evalRows.length) * 100;
+                const exnPct = (wins + fails) > 0 ? (wins / (wins + fails)) * 100 : null;
+                const posPct = (posRows / evalRows.length) * 100;
+                const avgRet = rets.reduce((acc, v) => acc + v, 0) / rets.length;
+                const mid = Math.floor(rets.length / 2);
+                const medRet = rets.length % 2 !== 0 ? rets[mid] : (rets[mid - 1] + rets[mid]) / 2;
+
+                document.getElementById('edge-kpi-win').textContent = winPct.toFixed(1) + '%';
+                document.getElementById('edge-kpi-win-sub').textContent = `${{wins}} / ${{evalRows.length}} evaluated`;
+                document.getElementById('edge-kpi-exn').textContent = exnPct !== null ? exnPct.toFixed(1) + '%' : '—';
+                document.getElementById('edge-kpi-fail-sub').textContent = `Fail: ${{failPct.toFixed(1)}}% (${{fails}})`;
+                document.getElementById('edge-kpi-pos').textContent = posPct.toFixed(1) + '%';
+                document.getElementById('edge-kpi-pos-sub').textContent = `${{posRows}} / ${{evalRows.length}} closed green`;
+                document.getElementById('edge-kpi-ret').textContent = (avgRet >= 0 ? '+' : '') + avgRet.toFixed(3) + '%';
+                document.getElementById('edge-kpi-ret').style.color = avgRet >= 0 ? '#10b981' : '#ef4444';
+                document.getElementById('edge-kpi-med').textContent = `Median: ${{(medRet >= 0 ? '+' : '') + medRet.toFixed(3)}}%`;
+            }} else {{
+                document.getElementById('edge-kpi-win').textContent = '—';
+                document.getElementById('edge-kpi-win-sub').textContent = 'Pending EOD evaluation';
+                document.getElementById('edge-kpi-exn').textContent = '—';
+                document.getElementById('edge-kpi-fail-sub').textContent = 'Fail: —';
+                document.getElementById('edge-kpi-pos').textContent = '—';
+                document.getElementById('edge-kpi-pos-sub').textContent = '0 evaluated';
+                document.getElementById('edge-kpi-ret').textContent = '—';
+                document.getElementById('edge-kpi-med').textContent = 'Median: —';
+            }}
+
+            // Sort display rows
+            matches.sort((a, b) => {{
+                if (sortBy === 'time_asc') return a[0].localeCompare(b[0]);
+                if (sortBy === 'ret_desc') return (b[14] ?? -999) - (a[14] ?? -999);
+                if (sortBy === 'vr_desc') return (b[10] ?? -999) - (a[10] ?? -999);
+                if (sortBy === 'h45_desc') return (b[6] ?? -999) - (a[6] ?? -999);
+                return b[0].localeCompare(a[0]);
+            }});
+
+            const displayRows = matches.slice(0, 500);
+            document.getElementById('edge-table-subtitle').textContent =
+                matches.length > 500
+                    ? `Showing top 500 of ${{matches.length}} matching signals`
+                    : `Showing ${{matches.length}} matching signals`;
+
+            if (displayRows.length === 0) {{
+                tbody.innerHTML = '<tr><td colspan="14" style="text-align:center; padding: 36px; color: var(--text-muted);">No signals match the current edge criteria and date filter.</td></tr>';
+                return;
+            }}
+
+            let htmlOut = '';
+            for (const r of displayRows) {{
+                const [ts, sym, at, p, dc, m15, h45, hd, r15, rd, vr, pcr, oi, ep, ret, st] = r;
+                const dcStr = dc !== null ? `${{dc > 0 ? '+' : ''}}${{dc.toFixed(2)}}%` : '—';
+                const dcColor = dc > 0 ? '#10b981' : dc < 0 ? '#ef4444' : '#cbd5e1';
+                const h45Str = h45 !== null ? h45.toFixed(2) : '—';
+                const h45Color = h45 > 0 ? '#10b981' : h45 < 0 ? '#ef4444' : '#cbd5e1';
+                const hdStr = hd !== null ? hd.toFixed(2) : '—';
+                const hdColor = hd > 0 ? '#10b981' : hd < 0 ? '#ef4444' : '#cbd5e1';
+                const rdStr = rd !== null ? rd.toFixed(1) : '—';
+                const vrStr = vr !== null ? `${{vr.toFixed(1)}}%` : '—';
+                const vrColor = vr >= 150 ? '#fbbf24' : vr >= 100 ? '#10b981' : '#cbd5e1';
+                const oiStr = oi !== null ? `${{oi > 0 ? '+' : ''}}${{oi.toFixed(2)}}%` : '—';
+                const oiColor = oi < -1.0 ? '#60a5fa' : oi > 0 ? '#10b981' : '#cbd5e1';
+                const epStr = ep !== null ? `₹${{ep.toFixed(2)}}` : 'Pending';
+                const retStr = ret !== null ? `${{ret > 0 ? '+' : ''}}${{ret.toFixed(2)}}%` : 'Pending';
+                const retColor = ret === null ? 'var(--text-muted)' : ret > 0 ? '#10b981' : ret < 0 ? '#ef4444' : '#cbd5e1';
+                const stColor = st === 'SUCCESS' ? '#10b981' : st === 'FAILED' ? '#ef4444' : st === 'NEUTRAL' ? '#9ca3af' : '#fbbf24';
+                const stLabel = st || 'PENDING';
+
+                htmlOut += `
+                <tr>
+                    <td>${{ts}}</td>
+                    <td style="font-weight: bold; color: #fff;">${{sym}}</td>
+                    <td style="font-size: 11px;">${{at.replace(/_/g, ' ')}}</td>
+                    <td>${{p !== null ? '₹' + p.toFixed(2) : '—'}}</td>
+                    <td style="font-weight: bold; color: ${{dcColor}};">${{dcStr}}</td>
+                    <td>${{m15 !== null ? m15.toFixed(2) : '—'}}</td>
+                    <td style="font-weight: bold; color: ${{h45Color}};">${{h45Str}}</td>
+                    <td style="font-weight: bold; color: ${{hdColor}};">${{hdStr}}</td>
+                    <td>${{rdStr}}</td>
+                    <td style="font-weight: bold; color: ${{vrColor}};">${{vrStr}}</td>
+                    <td style="font-weight: bold; color: ${{oiColor}};">${{oiStr}}</td>
+                    <td>${{epStr}}</td>
+                    <td style="font-weight: bold; color: ${{retColor}};">${{retStr}}</td>
+                    <td><span style="color: ${{stColor}}; font-weight: bold; background: ${{stColor}}18; padding: 2px 8px; border-radius: 12px; font-size: 11px;">${{stLabel}}</span></td>
+                </tr>`;
+            }}
+            tbody.innerHTML = htmlOut;
+        }}
+
+        function initEdgeScanner() {{
+            populateEdgeDates();
+            const savedPreset = localStorage.getItem('edge_filter_preset') || 'PULLBACK_45M_DAILY';
+            const presetEl = document.getElementById('inp-edge-preset');
+            if (presetEl) presetEl.value = savedPreset;
+            applyEdgePreset();
+        }}
+
         loadConfig();
         fetchSystemConfigAndInit();
         setTimeout(restoreFilters, 100);
         setTimeout(reapplySorting, 150);
         setTimeout(renderFocusAlerts, 160);
         setTimeout(applyBuildupFilters, 180);
+        setTimeout(initEdgeScanner, 190);
     </script>
     <div id="raw-alerts-json" style="display:none;">{alerts_json_str}</div>
+    <div id="edge-alerts-json" style="display:none;">{edge_alerts_json_str}</div>
 </body>
 </html>
 """
