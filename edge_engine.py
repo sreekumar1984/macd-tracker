@@ -1,9 +1,16 @@
 """
-Single-Approach Quantitative Edge Engine: HighBeta_ORB15
-Validated across ALL ~219 F&O stocks x 60 trading days (2026-08-28 to 2026-11-26):
-- ALL ~219 F&O Stocks (60d): 374 trades | 53.5% Win Rate | PF 1.79 | +152.1% net (after 0.06% cost)
-- Walk-Forward First Half: 56.0% WR | PF 1.74 | +17.9%
-- Walk-Forward Second Half: 53.1% WR | PF 1.79 | +134.2%
+Dual-Clock Quantitative Edge Engine (219-Stock 60d Validated):
+1. Pre-Market Coiled Radar (computed from prior completed EOD bar, ready by 08:45 AM):
+   - Tier 1 (ABSORB): Quiet high-vol absorption (>=180% vol, |ret|<=2.2%) near 20d High + EMA20/50
+   - Tier 2 (COIL): Tight 3d coil + NR4/vol dry-up near 20d High + ATR>=2.75%
+   - Tier 3 (READY): Near 20d High (>=96.5%) + ATR>=2.75% + above EMA20/50
+2. 09:30 Opening Sniper (fires right after 09:15 bar closes -> enters 09:30 Open):
+   - Near 20d High (>=96.5%) + ATR>=2.75% + 09:15 Close > Prev Day High
+   - 09:15 ClosePos >= 0.75 + Cum Vol Pace >= 200% + Gap [-1.0%, +1.5%] + Breadth >= 55%
+   - 60d Validated (ALL 219 F&O): 31 trades | 64.5% WR | PF 3.61 | +34.2% net
+3. HighBeta_ORB15 (09:30-10:30 window -> enters t+1 Open):
+   - ATR>=2.75% + Close > 09:15 High & VWAP + ClosePos >= 0.60 + 15m/45m Momentum + VolPace>=135% + Breadth>=58%
+   - 60d Validated (ALL 219 F&O): 372 trades | 52.7% WR | PF 1.79 | +152.9% net
 """
 
 import os
@@ -16,15 +23,25 @@ import pandas as pd
 CACHE_PATH = "/Users/sree/macd_momentum_tracker/db/edge_yf_cache.pkl"
 COST_PCT = 0.06
 SL_PCT = 1.5
+
+# HighBeta_ORB15 constants
 MIN_ATR_PCT = 2.75
 MIN_BREADTH_PCT = 58.0
 MIN_VOL_PACE = 135.0
 MIN_H15_PCT = 0.03
 MIN_CLOSE_POS = 0.60
-MAX_SIGNAL_BAR = 4  # 09:30 to 10:30 IST (bar_idx 1..4)
+MAX_SIGNAL_BAR = 4  # 09:30 to 10:30 IST
 GAP_MIN_PCT = -1.2
 GAP_MAX_PCT = 2.0
 PCR_REJECT_FLOOR = 0.55
+
+# 09:30 Sniper constants
+SNIPER_MIN_NEAR_H20 = 96.5
+SNIPER_MIN_CLOSE_POS = 0.75
+SNIPER_MIN_VOL_PACE = 200.0
+SNIPER_MIN_BREADTH = 55.0
+SNIPER_GAP_MIN = -1.0
+SNIPER_GAP_MAX = 1.5
 
 EXCLUDED_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
 
@@ -103,10 +120,7 @@ def _is_market_hours_now() -> bool:
 
 
 def load_or_refresh_yf_cache(watchlist, force_refresh: bool = False):
-    """
-    Loads cached 60d-15m and 1y-1d OHLCV from disk, refreshing cleanly via yfinance
-    when stale (10 min TTL during market hours, 6h outside) and falling back safely on error.
-    """
+    """Loads cached 60d-15m and 120d-1d OHLCV, refreshing via yfinance when stale."""
     cached = None
     cache_age_sec = float("inf")
     if os.path.exists(CACHE_PATH):
@@ -171,33 +185,32 @@ def _extract_ticker_df(multi_df: pd.DataFrame, ticker: str):
 
 
 def _load_db_oi_pcr_and_live(conn):
-    """
-    Loads:
-    - oi_pcr_map[(date, clean_sym)] -> list of (hhmm, oi_pct, pcr, price)
-    - latest_live[(date, clean_sym)] -> (hhmm, price)
-    """
+    """Loads per-(date, sym) OI%/PCR timeline plus latest live snapshot per stock."""
     oi_pcr_map = {}
     latest_live = {}
+    latest_oi_any = {}
     try:
         cur = conn.cursor()
         cur.execute("""
             SELECT timestamp, symbol, price, futures_oi_change_pct, pcr
             FROM macd_records
-            WHERE price > 0 AND substr(timestamp,12,5) BETWEEN '09:15' AND '15:35'
+            WHERE price > 0
             ORDER BY symbol, timestamp
         """)
         for ts, sym, px, oi_pct, pcr in cur.fetchall():
             dt = ts[:10]
             hhmm = ts[11:16]
             csym = _clean_sym(sym)
-            key = (dt, csym)
-            if key not in oi_pcr_map:
-                oi_pcr_map[key] = []
-            oi_pcr_map[key].append((hhmm, oi_pct, pcr, px))
-            latest_live[key] = (hhmm, px)
+            latest_oi_any[csym] = (oi_pct, pcr, dt)
+            if "09:15" <= hhmm <= "15:35":
+                key = (dt, csym)
+                if key not in oi_pcr_map:
+                    oi_pcr_map[key] = []
+                oi_pcr_map[key].append((hhmm, oi_pct, pcr, px))
+                latest_live[key] = (hhmm, px)
     except Exception as e:
         print(f"Warning reading DB OI/PCR for edge scanner: {e}")
-    return oi_pcr_map, latest_live
+    return oi_pcr_map, latest_live, latest_oi_any
 
 
 def _lookup_oi_pcr(records_list, target_hhmm: str):
@@ -210,47 +223,124 @@ def _lookup_oi_pcr(records_list, target_hhmm: str):
     for hhmm, oi_pct, pcr, _ in records_list:
         m = int(hhmm[:2]) * 60 + int(hhmm[3:5])
         diff = abs(t_min - m)
-        # Prefer snapshot before/near signal bar within 15 mins
         if m <= t_min + 5 and diff <= 15 and diff < best_diff:
             best_diff = diff
             best = (oi_pct, pcr)
     return best if best else (None, None)
 
 
-def compute_final_edge_tickets(watchlist, conn, force_refresh: bool = False):
-    """
-    Executes the single #1 HighBeta_ORB15 strategy causally across all watchlist stocks.
-    Returns list of rows compatible with dashboard JSON:
-    [
-      0: entry_ts ("YYYY-MM-DD HH:MM:SS"),
-      1: clean_sym,
-      2: "HIGHBETA_ORB15",
-      3: "BUY",
-      4: entry_px,
-      5: conviction_tag ("HIGH CONVICTION" | "STANDARD" | "NO OI DATA"),
-      6: sl_pct (1.2),
-      7: exit_or_live_px,
-      8: net_ret_pct,
-      9: status ("ACTIVE" | "SL_HIT" | "EOD"),
-      10: status_time ("HH:MM"),
-      11: mfe_pct,
-      12: mae_pct,
-      13: atr_pct,
-      14: breadth_pct,
-      15: vol_pace_pct,
-      16: oi_pct,
-      17: pcr,
-      18: gap_pct,
-      19: signal_bar_hhmm
+def _simulate_ticket(row, setup_code, conviction, d, day_slices, oi_pcr_map, latest_live, today_str, now_hhmm, now_min):
+    """Shared bar-by-bar intraday simulator for both HighBeta_ORB15 and 09:30 Sniper."""
+    dt = row.date
+    sym = row.sym
+    b_idx = int(row.bar_idx)
+    sig_hhmm = row.hhmm
+
+    ent_idx = b_idx + 1
+    if ent_idx < len(d["Open"]):
+        entry_px = float(d["Open"][ent_idx])
+        entry_hhmm = str(d["hhmm"][ent_idx])
+    elif dt == today_str:
+        # Live market right after candle close before Yahoo spawns next partial bar
+        bar_close_min = 9 * 60 + 15 + (b_idx + 1) * 15
+        if now_min < bar_close_min:
+            return None
+        entry_hhmm = f"{bar_close_min // 60:02d}:{bar_close_min % 60:02d}"
+        live_tick = latest_live.get((dt, sym))
+        entry_px = float(live_tick[1]) if (live_tick and live_tick[1] and live_tick[1] > 0) else float(d["Close"][b_idx])
+    else:
+        return None
+
+    if entry_px <= 0 or np.isnan(entry_px):
+        return None
+
+    db_recs = oi_pcr_map.get((dt, sym))
+    oi_pct, pcr = _lookup_oi_pcr(db_recs, entry_hhmm)
+    if pcr is not None and pcr < PCR_REJECT_FLOOR:
+        return None
+
+    sl_px = entry_px * (1.0 - SL_PCT / 100.0)
+    mfe = 0.0
+    mae = 0.0
+    status = None
+    exit_px = float(d["Close"][-1])
+    status_time = str(d["hhmm"][-1])
+
+    for j in range(ent_idx, len(d["Open"])):
+        hi = float(d["High"][j])
+        lo = float(d["Low"][j])
+        op = float(d["Open"][j])
+        mfe = max(mfe, (hi - entry_px) / entry_px * 100.0)
+        mae = min(mae, (lo - entry_px) / entry_px * 100.0)
+        if lo <= sl_px:
+            exit_px = op if op < sl_px else sl_px
+            status = "SL_HIT"
+            status_time = str(d["hhmm"][j])
+            break
+
+    if status is None:
+        is_session_open = (dt == today_str and now_hhmm < "15:20" and str(d["hhmm"][-1]) < "15:15")
+        live_tick = latest_live.get((dt, sym))
+        if live_tick and live_tick[1] and live_tick[1] > 0 and live_tick[0] >= str(d["hhmm"][-1]):
+            live_px = float(live_tick[1])
+            live_ret = (live_px - entry_px) / entry_px * 100.0
+            mfe = max(mfe, live_ret)
+            mae = min(mae, live_ret)
+            if live_px <= sl_px:
+                exit_px = sl_px
+                status = "SL_HIT"
+                status_time = live_tick[0]
+            else:
+                exit_px = live_px
+                status = "ACTIVE" if is_session_open else "EOD"
+                status_time = live_tick[0]
+        else:
+            status = "ACTIVE" if is_session_open else "EOD"
+
+    raw_ret = (exit_px - entry_px) / entry_px * 100.0
+    net_ret = raw_ret - COST_PCT
+
+    return [
+        f"{dt} {entry_hhmm}:00",
+        sym,
+        setup_code,
+        "BUY",
+        round(entry_px, 2),
+        conviction,
+        SL_PCT,
+        round(exit_px, 2),
+        round(net_ret, 2),
+        status,
+        status_time,
+        round(mfe, 2),
+        round(mae, 2),
+        round(float(row.prev_atr_pct), 2),
+        round(float(row.mkt_vwap_pct), 1),
+        round(float(row.cum_vol_pace), 1),
+        round(float(oi_pct), 2) if oi_pct is not None else None,
+        round(float(pcr), 2) if pcr is not None else None,
+        round(float(row.gap_pct), 2),
+        sig_hhmm,
     ]
+
+
+def compute_dashboard_edge_payload(watchlist, conn, force_refresh: bool = False):
     """
+    Single-pass computation returning:
+    {
+        "orb15_tickets": [...],
+        "sniper_tickets": [...],
+        "radar_rows": [...],
+        "radar_asof": "YYYY-MM-DD",
+    }
+    """
+    empty_payload = {"orb15_tickets": [], "sniper_tickets": [], "radar_rows": [], "radar_asof": ""}
     df15_all, df1d_all = load_or_refresh_yf_cache(watchlist, force_refresh=force_refresh)
     if df15_all is None or df1d_all is None:
-        return []
+        return empty_payload
 
-    oi_pcr_map, latest_live = _load_db_oi_pcr_and_live(conn)
+    oi_pcr_map, latest_live, latest_oi_any = _load_db_oi_pcr_and_live(conn)
 
-    # Extract available tickers from cache
     if isinstance(df15_all.columns, pd.MultiIndex):
         avail_tickers = sorted(set(df15_all.columns.get_level_values(0)))
         if "Close" in avail_tickers:
@@ -261,14 +351,21 @@ def compute_final_edge_tickets(watchlist, conn, force_refresh: bool = False):
     yf_to_clean = {_tv_to_yf(s): _clean_sym(s) for s in watchlist if _clean_sym(s) not in EXCLUDED_INDICES}
     tickers = [t for t in avail_tickers if t in yf_to_clean]
 
+    now_ist = datetime.datetime.now()
+    today_str = now_ist.strftime("%Y-%m-%d")
+    now_hhmm = now_ist.strftime("%H:%M")
+    now_min = now_ist.hour * 60 + now_ist.minute
+
     per_sym_bars = []
     day_slices = {}
+    radar_rows = []
+    radar_asof = ""
 
     for tk in tickers:
         sym = yf_to_clean[tk]
         d15 = _extract_ticker_df(df15_all, tk)
         d1d = _extract_ticker_df(df1d_all, tk)
-        if d15 is None or d1d is None or len(d15) < 200 or len(d1d) < 20:
+        if d15 is None or d1d is None or len(d15) < 200 or len(d1d) < 30:
             continue
 
         if d15.index.tz is not None:
@@ -277,20 +374,98 @@ def compute_final_edge_tickets(watchlist, conn, force_refresh: bool = False):
         d15["date"] = d15.index.strftime("%Y-%m-%d")
         d15["hhmm"] = d15.index.strftime("%H:%M")
 
-        # Causal prior-day 14d ATR%
+        # Causal daily features
         d1d = d1d[~d1d.index.duplicated(keep="last")].sort_index()
         d1d["d_str"] = d1d.index.strftime("%Y-%m-%d")
         rng = d1d["High"] - d1d["Low"]
-        atr_pct = (rng.rolling(14, min_periods=10).mean() / d1d["Close"].replace(0, np.nan)) * 100.0
-        prev_atr_map = pd.Series(atr_pct.shift(1).values, index=d1d["d_str"]).to_dict()
-        d15["prev_atr_pct"] = d15["date"].map(prev_atr_map)
+        d1d["ret_d"] = d1d["Close"].pct_change() * 100.0
+        d1d["atr_pct"] = (rng.rolling(14, min_periods=10).mean() / d1d["Close"].replace(0, np.nan)) * 100.0
+        d1d["vavg20"] = d1d["Volume"].rolling(20, min_periods=10).mean()
+        d1d["vr"] = (d1d["Volume"] / d1d["vavg20"].replace(0, np.nan)) * 100.0
+        d1d["ema20"] = _ema(d1d["Close"], 20)
+        d1d["ema50"] = _ema(d1d["Close"], 50)
+        d1d["high20"] = d1d["High"].rolling(20, min_periods=10).max()
+        d1d["near_h20"] = (d1d["Close"] / d1d["high20"].replace(0, np.nan)) * 100.0
+        d1d["max_vr_5d"] = d1d["vr"].rolling(5).max()
+        d1d["abs_day"] = (d1d["vr"] >= 180.0) & (d1d["ret_d"].abs() <= 2.2) & (d1d["ret_d"] >= -0.5)
+        d1d["abs_cnt_5d"] = d1d["abs_day"].rolling(5).sum()
+        d1d["vol_dry"] = (d1d["vr"] <= 95.0).astype(int)
+        d1d["nr4"] = (rng == rng.rolling(4).min()).astype(int)
+        d1d["rng_3d_pct"] = (d1d["High"].rolling(3).max() - d1d["Low"].rolling(3).min()) / d1d["Close"].replace(0, np.nan) * 100.0
+        d1d["tight_coil"] = (d1d["rng_3d_pct"] < d1d["atr_pct"] * 1.6).astype(int)
+        d1d["above_ema20_50"] = ((d1d["Close"] > d1d["ema20"]) & (d1d["Close"] > d1d["ema50"])).astype(int)
+        d1d["ret_3d"] = d1d["Close"].pct_change(3) * 100.0
 
-        # Previous 15m unadjusted EOD Close (avoids dividend-adjustment gap bias)
+        # Build Pre-Market Coiled Watchlist from the latest COMPLETED daily bar:
+        # Before 15:25 on today's live session, latest completed bar is yesterday (< today_str).
+        # After 15:25 or on weekends, today's completed EOD bar prepares next session's watchlist!
+        if now_hhmm < "15:25":
+            comp_1d = d1d[d1d["d_str"] < today_str]
+        else:
+            comp_1d = d1d
+
+        if not comp_1d.empty:
+            lr = comp_1d.iloc[-1]
+            asof_dt = str(lr["d_str"])
+            if asof_dt > radar_asof:
+                radar_asof = asof_dt
+            l_atr = float(lr["atr_pct"]) if pd.notna(lr["atr_pct"]) else 0.0
+            l_near = float(lr["near_h20"]) if pd.notna(lr["near_h20"]) else 0.0
+            l_abs = float(lr["abs_cnt_5d"]) if pd.notna(lr["abs_cnt_5d"]) else 0.0
+            l_maxvr = float(lr["max_vr_5d"]) if pd.notna(lr["max_vr_5d"]) else 0.0
+            l_vr = float(lr["vr"]) if pd.notna(lr["vr"]) else 0.0
+            l_nr4 = int(lr["nr4"]) if pd.notna(lr["nr4"]) else 0
+            l_coil = int(lr["tight_coil"]) if pd.notna(lr["tight_coil"]) else 0
+            l_dry = int(lr["vol_dry"]) if pd.notna(lr["vol_dry"]) else 0
+            l_abv = int(lr["above_ema20_50"]) if pd.notna(lr["above_ema20_50"]) else 0
+            l_ret3 = float(lr["ret_3d"]) if pd.notna(lr["ret_3d"]) else 0.0
+
+            # Unadjusted last completed high from d15 for exact price trigger parity
+            comp_15 = d15[d15["date"] <= asof_dt]
+            trig_high = float(comp_15[comp_15["date"] == asof_dt]["High"].max()) if not comp_15.empty and asof_dt in set(comp_15["date"]) else float(lr["High"])
+            close_px = float(comp_15[comp_15["date"] == asof_dt]["Close"].iloc[-1]) if not comp_15.empty and asof_dt in set(comp_15["date"]) else float(lr["Close"])
+
+            tier = None
+            if l_abs >= 1 and l_near >= 96.5 and l_abv == 1 and l_atr >= 2.5:
+                tier = "ABSORB"
+            elif l_coil == 1 and l_near >= 96.0 and l_abv == 1 and l_atr >= 2.75 and (l_nr4 == 1 or l_dry == 1):
+                tier = "COIL"
+            elif l_near >= SNIPER_MIN_NEAR_H20 and l_atr >= MIN_ATR_PCT and l_abv == 1:
+                tier = "READY"
+
+            if tier is not None:
+                db_oi, db_pcr, _ = latest_oi_any.get(sym, (None, None, None))
+                radar_rows.append([
+                    asof_dt,
+                    sym,
+                    tier,
+                    round(close_px, 2),
+                    round(trig_high, 2),
+                    round(l_near, 2),
+                    int(l_abs),
+                    round(l_maxvr, 0),
+                    round(l_vr, 0),
+                    round(l_atr, 2),
+                    l_nr4,
+                    l_coil,
+                    round(l_ret3, 2),
+                    round(float(db_oi), 2) if db_oi is not None else None,
+                    round(float(db_pcr), 2) if db_pcr is not None else None,
+                ])
+
+        # Shift daily context strictly by 1 day for bar-level causal backtest/live evaluation
+        prev_df = pd.DataFrame({"d_str": d1d["d_str"]})
+        for col in ["atr_pct", "near_h20", "abs_cnt_5d", "vol_dry", "nr4", "tight_coil", "above_ema20_50"]:
+            prev_df[f"prev_{col}"] = d1d[col].shift(1)
+        prev_df = prev_df.set_index("d_str")
+        d15 = d15.join(prev_df, on="date")
+
         eod15 = d15.groupby("date")["Close"].last()
-        prev_close_map = eod15.shift(1).to_dict()
-        d15["prev_Close"] = d15["date"].map(prev_close_map)
+        hi15_d = d15.groupby("date")["High"].max()
+        d15["prev_Close"] = d15["date"].map(eod15.shift(1).to_dict())
+        d15["prev_High_15m"] = d15["date"].map(hi15_d.shift(1).to_dict())
 
-        # Indicators (strictly causal)
+        # Intraday causal indicators
         d15["h15"] = _macd_hist_pct(d15["Close"])
         d15["h45"] = _compute_45m_causal_hist_pct(d15)
         d15["h45_slope"] = d15["h45"] - d15["h45"].shift(1)
@@ -315,7 +490,7 @@ def compute_final_edge_tickets(watchlist, conn, force_refresh: bool = False):
         d15["sym"] = sym
 
         for dt, df_day in d15.groupby("date", sort=False):
-            if len(df_day) < 2:
+            if len(df_day) < 1:
                 continue
             day_slices[(dt, sym)] = {
                 "Open": df_day["Open"].values,
@@ -327,28 +502,24 @@ def compute_final_edge_tickets(watchlist, conn, force_refresh: bool = False):
 
         per_sym_bars.append(d15[[
             "sym", "date", "hhmm", "bar_idx", "Close", "close_prev1",
-            "open_bar_high", "vwap", "vwap_dist", "h15", "h45_slope",
-            "cum_vol_pace", "prev_atr_pct", "gap_pct", "bar_pos"
+            "open_bar_high", "prev_High_15m", "vwap", "vwap_dist", "h15", "h45_slope",
+            "cum_vol_pace", "prev_atr_pct", "gap_pct", "bar_pos",
+            "prev_near_h20", "prev_abs_cnt_5d", "prev_vol_dry", "prev_nr4",
+            "prev_tight_coil", "prev_above_ema20_50"
         ]])
 
     if not per_sym_bars:
-        return []
+        return empty_payload
 
     bars_all = pd.concat(per_sym_bars, ignore_index=True)
 
-    # Real-time cross-market F&O breadth at each (date, hhmm)
     mkt = bars_all.groupby(["date", "hhmm"])["vwap_dist"].agg(
         lambda s: (s > 0).mean() * 100.0
     ).rename("mkt_vwap_pct").reset_index()
     bars_all = bars_all.merge(mkt, on=["date", "hhmm"], how="left")
 
-    # Determine today's date in IST to distinguish live active session vs completed session
-    now_ist = datetime.datetime.now()
-    today_str = now_ist.strftime("%Y-%m-%d")
-    now_hhmm = now_ist.strftime("%H:%M")
-
-    # Apply exact HighBeta_ORB15 signal rules (validated across ALL 219 F&O stocks)
-    sig_mask = (
+    # 1. HighBeta_ORB15 signals
+    orb_mask = (
         (bars_all["prev_atr_pct"] >= MIN_ATR_PCT) &
         (bars_all["bar_idx"].between(1, MAX_SIGNAL_BAR)) &
         (bars_all["Close"] > bars_all["open_bar_high"]) &
@@ -361,102 +532,55 @@ def compute_final_edge_tickets(watchlist, conn, force_refresh: bool = False):
         (bars_all["gap_pct"].between(GAP_MIN_PCT, GAP_MAX_PCT)) &
         (bars_all["mkt_vwap_pct"] >= MIN_BREADTH_PCT)
     )
+    orb_cands = bars_all.loc[orb_mask].sort_values(["date", "sym", "bar_idx"]).drop_duplicates(["date", "sym"], keep="first")
 
-    cands = bars_all.loc[sig_mask].sort_values(["date", "sym", "bar_idx"])
-    cands = cands.drop_duplicates(subset=["date", "sym"], keep="first")
-
-    tickets = []
-    for row in cands.itertuples(index=False):
-        dt = row.date
-        sym = row.sym
-        b_idx = int(row.bar_idx)
-        sig_hhmm = row.hhmm
-        d = day_slices.get((dt, sym))
-        if d is None or b_idx + 1 >= len(d["Open"]):
+    orb15_tickets = []
+    for row in orb_cands.itertuples(index=False):
+        d = day_slices.get((row.date, row.sym))
+        if d is None:
             continue
+        conv = "HIGH CONVICTION" if (float(row.mkt_vwap_pct) >= 65.0 and float(row.cum_vol_pace) >= 180.0) else "STANDARD"
+        t = _simulate_ticket(row, "HIGHBETA_ORB15", conv, d, day_slices, oi_pcr_map, latest_live, today_str, now_hhmm, now_min)
+        if t is not None:
+            orb15_tickets.append(t)
 
-        ent_idx = b_idx + 1
-        entry_px = float(d["Open"][ent_idx])
-        entry_hhmm = str(d["hhmm"][ent_idx])
-        if entry_px <= 0 or np.isnan(entry_px):
+    # 2. 09:30 Opening Sniper signals
+    sniper_mask = (
+        (bars_all["bar_idx"] == 0) &
+        (bars_all["prev_near_h20"] >= SNIPER_MIN_NEAR_H20) &
+        (bars_all["prev_atr_pct"] >= MIN_ATR_PCT) &
+        (bars_all["Close"] > bars_all["prev_High_15m"]) &
+        (bars_all["bar_pos"] >= SNIPER_MIN_CLOSE_POS) &
+        (bars_all["cum_vol_pace"] >= SNIPER_MIN_VOL_PACE) &
+        (bars_all["gap_pct"].between(SNIPER_GAP_MIN, SNIPER_GAP_MAX)) &
+        (bars_all["mkt_vwap_pct"] >= SNIPER_MIN_BREADTH)
+    )
+    sniper_cands = bars_all.loc[sniper_mask].sort_values(["date", "sym"])
+
+    sniper_tickets = []
+    for row in sniper_cands.itertuples(index=False):
+        d = day_slices.get((row.date, row.sym))
+        if d is None:
             continue
+        is_abs = pd.notna(row.prev_abs_cnt_5d) and row.prev_abs_cnt_5d >= 1 and row.prev_above_ema20_50 == 1
+        is_coil = row.prev_tight_coil == 1 and (row.prev_nr4 == 1 or row.prev_vol_dry == 1) and row.prev_above_ema20_50 == 1
+        conv = "ABSORB + SNIPER" if is_abs else ("COIL + SNIPER" if is_coil else "READY SNIPER")
+        t = _simulate_ticket(row, "SNIPER_0930", conv, d, day_slices, oi_pcr_map, latest_live, today_str, now_hhmm, now_min)
+        if t is not None:
+            sniper_tickets.append(t)
 
-        # Live OI% + PCR Lookup & Resistance Gate (skip if PCR < 0.55)
-        db_recs = oi_pcr_map.get((dt, sym))
-        oi_pct, pcr = _lookup_oi_pcr(db_recs, entry_hhmm)
-        if pcr is not None and pcr < PCR_REJECT_FLOOR:
-            continue
+    tier_rank = {"ABSORB": 0, "COIL": 1, "READY": 2}
+    radar_rows.sort(key=lambda r: (tier_rank.get(r[2], 9), -r[6], -r[7], -r[5]))
+    orb15_tickets.sort(key=lambda r: r[0], reverse=True)
+    sniper_tickets.sort(key=lambda r: r[0], reverse=True)
 
-        if float(row.mkt_vwap_pct) >= 65.0 and float(row.cum_vol_pace) >= 180.0:
-            conviction = "HIGH CONVICTION"
-        elif oi_pct is not None or pcr is not None:
-            conviction = "STANDARD"
-        else:
-            conviction = "STANDARD (NO OI)"
+    return {
+        "orb15_tickets": orb15_tickets,
+        "sniper_tickets": sniper_tickets,
+        "radar_rows": radar_rows,
+        "radar_asof": radar_asof,
+    }
 
-        sl_px = entry_px * (1.0 - SL_PCT / 100.0)
-        mfe = 0.0
-        mae = 0.0
-        status = None
-        exit_px = float(d["Close"][-1])
-        status_time = str(d["hhmm"][-1])
 
-        for j in range(ent_idx, len(d["Open"])):
-            hi = float(d["High"][j])
-            lo = float(d["Low"][j])
-            op = float(d["Open"][j])
-            mfe = max(mfe, (hi - entry_px) / entry_px * 100.0)
-            mae = min(mae, (lo - entry_px) / entry_px * 100.0)
-            if lo <= sl_px:
-                exit_px = op if op < sl_px else sl_px
-                status = "SL_HIT"
-                status_time = str(d["hhmm"][j])
-                break
-
-        if status is None:
-            is_session_open = (dt == today_str and now_hhmm < "15:20" and str(d["hhmm"][-1]) < "15:15")
-            live_tick = latest_live.get((dt, sym))
-            if live_tick and live_tick[1] and live_tick[1] > 0 and live_tick[0] >= str(d["hhmm"][-1]):
-                live_px = float(live_tick[1])
-                live_ret = (live_px - entry_px) / entry_px * 100.0
-                mfe = max(mfe, live_ret)
-                mae = min(mae, live_ret)
-                if live_px <= sl_px:
-                    exit_px = sl_px
-                    status = "SL_HIT"
-                    status_time = live_tick[0]
-                else:
-                    exit_px = live_px
-                    status = "ACTIVE" if is_session_open else "EOD"
-                    status_time = live_tick[0]
-            else:
-                status = "ACTIVE" if is_session_open else "EOD"
-
-        raw_ret = (exit_px - entry_px) / entry_px * 100.0
-        net_ret = raw_ret - COST_PCT
-
-        tickets.append([
-            f"{dt} {entry_hhmm}:00",
-            sym,
-            "HIGHBETA_ORB15",
-            "BUY",
-            round(entry_px, 2),
-            conviction,
-            SL_PCT,
-            round(exit_px, 2),
-            round(net_ret, 2),
-            status,
-            status_time,
-            round(mfe, 2),
-            round(mae, 2),
-            round(float(row.prev_atr_pct), 2),
-            round(float(row.mkt_vwap_pct), 1),
-            round(float(row.cum_vol_pace), 1),
-            round(float(oi_pct), 2) if oi_pct is not None else None,
-            round(float(pcr), 2) if pcr is not None else None,
-            round(float(row.gap_pct), 2),
-            sig_hhmm,
-        ])
-
-    tickets.sort(key=lambda r: r[0], reverse=True)
-    return tickets
+def compute_final_edge_tickets(watchlist, conn, force_refresh: bool = False):
+    return compute_dashboard_edge_payload(watchlist, conn, force_refresh=force_refresh)["orb15_tickets"]

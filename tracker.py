@@ -6,6 +6,7 @@ import time
 import threading
 import logging
 import socket
+import subprocess
 from datetime import datetime, time as datetime_time
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse
@@ -22,10 +23,14 @@ import db_manager
 import watchlist_manager
 import analyzer
 import bhavcopy_scraper
+import edge_engine
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 LAST_EOD_RUN_DATE = None
+LAST_PREMARKET_RADAR_DATE = None
+LAST_CANDLE_REFRESH_SLOT = None
+SENT_SNIPER_KEYS = set()
 WATCHLIST = []
 DB_WRITE_LOCK = threading.Lock()
 DATA_UPDATED_EVENT = threading.Event()
@@ -700,6 +705,102 @@ def run_dashboard_generator_loop():
             print(f"Error in dashboard generator loop: {e}")
             time.sleep(5)
 
+def _notify_macos(title: str, body: str):
+    """Non-blocking best-effort desktop notification on macOS."""
+    try:
+        t_clean = title.replace('"', "'")
+        b_clean = body.replace('"', "'")
+        subprocess.run(
+            ["osascript", "-e", f'display notification "{b_clean}" with title "{t_clean}" sound name "Glass"'],
+            timeout=3,
+            capture_output=True,
+        )
+    except Exception:
+        pass
+
+
+def _run_morning_sniper_cycle(watchlist):
+    """
+    Runs:
+    1) Pre-Market Coiled Radar refresh once between 08:45-09:14 IST on weekdays.
+    2) Exact 15m candle-close Sniper + HighBeta_ORB15 cache refresh & alert check during 09:30-10:35 IST.
+    """
+    global LAST_PREMARKET_RADAR_DATE, LAST_CANDLE_REFRESH_SLOT, SENT_SNIPER_KEYS
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return
+
+    today_str = now.strftime("%Y-%m-%d")
+    hhmm = now.hour * 60 + now.minute
+
+    # Stage 1: Pre-Market Coiled Radar (08:45 - 09:14 IST)
+    if (8 * 60 + 45) <= hhmm <= (9 * 60 + 14) and LAST_PREMARKET_RADAR_DATE != today_str:
+        print(f"🌅 Running 08:45 Pre-Market Coiled Radar refresh for {today_str}...")
+        try:
+            with DB_WRITE_LOCK:
+                conn = db_manager.sqlite3.connect(db_manager.DB_PATH)
+                payload = edge_engine.compute_dashboard_edge_payload(watchlist, conn, force_refresh=True)
+                conn.close()
+            LAST_PREMARKET_RADAR_DATE = today_str
+            top_watch = [f"{r[1]}({r[2]})" for r in payload.get("radar_rows", [])[:6]]
+            if top_watch:
+                msg = ", ".join(top_watch)
+                print(f"🔭 Pre-Market Coiled Watchlist: {msg}")
+                _notify_macos("🌅 Pre-Market Coiled Radar", msg)
+            DATA_UPDATED_EVENT.set()
+        except Exception as e:
+            print(f"  ⚠️ Error in Pre-Market Radar cycle: {e}")
+        return
+
+    # Stage 2: Exact 15m candle close Sniper check (09:30 - 10:35 IST)
+    if (9 * 60 + 30) <= hhmm <= (10 * 60 + 35):
+        slot_id = f"{today_str}_{(hhmm - (9 * 60 + 15)) // 15}"
+        if LAST_CANDLE_REFRESH_SLOT != slot_id and now.second >= 4:
+            print(f"🎯 Morning Candle-Close Edge Scan ({now.strftime('%H:%M:%S')} IST)...")
+            try:
+                with DB_WRITE_LOCK:
+                    conn = db_manager.sqlite3.connect(db_manager.DB_PATH)
+                    payload = edge_engine.compute_dashboard_edge_payload(watchlist, conn, force_refresh=True)
+                    conn.close()
+                LAST_CANDLE_REFRESH_SLOT = slot_id
+                today_hits = [
+                    r for r in (payload.get("sniper_tickets", []) + payload.get("orb15_tickets", []))
+                    if r[0].startswith(today_str)
+                ]
+                for r in today_hits:
+                    k = f"{r[0]}|{r[1]}|{r[2]}"
+                    if k not in SENT_SNIPER_KEYS:
+                        SENT_SNIPER_KEYS.add(k)
+                        msg = f"{r[1]} BUY @ ₹{r[4]} (SL ₹{round(r[4]*(1-r[6]/100), 2)} | {r[5]})"
+                        print(f"🚀 NEW {r[2]} ALERT: {msg}")
+                        _notify_macos(f"🔭 {r[2]} BUY", msg)
+                DATA_UPDATED_EVENT.set()
+            except Exception as e:
+                print(f"  ⚠️ Error in morning sniper cycle: {e}")
+
+
+def _compute_smart_sleep_seconds(default_interval: float) -> float:
+    """Aligns wakeups right onto 08:50 pre-market & 09:30:05..10:30:05 candle closes."""
+    now = datetime.now()
+    if now.weekday() >= 5:
+        return default_interval
+
+    sec_of_day = now.hour * 3600 + now.minute * 60 + now.second
+    targets = [
+        8 * 3600 + 50 * 60 + 5,
+        9 * 3600 + 30 * 60 + 5,
+        9 * 3600 + 45 * 60 + 5,
+        10 * 3600 + 0 * 60 + 5,
+        10 * 3600 + 15 * 60 + 5,
+        10 * 3600 + 30 * 60 + 5,
+    ]
+    for t in targets:
+        diff = t - sec_of_day
+        if 2 <= diff <= default_interval:
+            return float(diff)
+    return default_interval
+
+
 def run_scheduler_loop():
     global WATCHLIST
     watchlist = WATCHLIST
@@ -727,18 +828,22 @@ def run_scheduler_loop():
         
     if config.get("tracking_active", True):
         poll_and_save(watchlist)
+        _run_morning_sniper_cycle(watchlist)
     else:
         print("💤 Tracking is currently stopped (inactive in config). Skipping startup poll.")
     
     while True:
         try:
-            print(f"\nSleeping for {config.get('poll_interval_minutes')} minutes...")
-            time.sleep(interval_seconds)
+            sleep_sec = _compute_smart_sleep_seconds(interval_seconds)
+            print(f"\nSleeping for {sleep_sec:.0f}s...")
+            time.sleep(sleep_sec)
             config = load_config()
             update_logging_level()
             interval_seconds = config.get("poll_interval_minutes", 2.0) * 60
+            _run_morning_sniper_cycle(watchlist)
             if config.get("tracking_active", True):
                 poll_and_save(watchlist)
+                _run_morning_sniper_cycle(watchlist)
             else:
                 print("💤 Tracking is currently stopped (inactive in config). Skipping scheduled poll.")
         except Exception as e:

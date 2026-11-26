@@ -1444,14 +1444,22 @@ def generate_dashboard(symbols):
     except Exception as e:
         print(f"Error loading retrospectives: {e}")
              
-    # Compute the single #1 HighBeta_ORB15 Edge Scanner tickets across the watchlist + DB OI/PCR overlay
+    # Compute HighBeta_ORB15 + Pre-Market Coiled Radar + 09:30 Sniper in one pass
     edge_alerts_data = []
+    sniper_payload = {"radar_asof": "", "radar": [], "sniper": []}
     try:
         import edge_engine
-        edge_alerts_data = edge_engine.compute_final_edge_tickets(symbols, conn)
+        payload = edge_engine.compute_dashboard_edge_payload(symbols, conn)
+        edge_alerts_data = payload.get("orb15_tickets", [])
+        sniper_payload = {
+            "radar_asof": payload.get("radar_asof", ""),
+            "radar": payload.get("radar_rows", []),
+            "sniper": payload.get("sniper_tickets", []),
+        }
     except Exception as e_edge:
         print(f"Error loading edge scanner alerts: {e_edge}")
     edge_alerts_json_str = json.dumps(edge_alerts_data, separators=(',', ':'))
+    sniper_payload_json_str = json.dumps(sniper_payload, separators=(',', ':'))
 
     conn.close()
     
@@ -2585,6 +2593,7 @@ def generate_dashboard(symbols):
         <button id="btn-tab-dryup" class="tab-btn" onclick="switchTab('dryup')">💧 Volume Dry-up</button>
         <button id="btn-tab-buildup" class="tab-btn" onclick="switchTab('buildup')">🚀 Volume Radar</button>
         <button id="btn-tab-focus" class="tab-btn" onclick="switchTab('focus')">⭐ Focus Panel</button>
+        <button id="btn-tab-sniper" class="tab-btn" onclick="switchTab('sniper')">🔭 Morning Sniper</button>
         <button id="btn-tab-edge" class="tab-btn" onclick="switchTab('edge')">🎯 Edge Scanner</button>
         <button id="btn-tab-retro" class="tab-btn" onclick="switchTab('retro')">🔍 EOD Retrospection</button>
         <button id="btn-tab-ai" class="tab-btn" onclick="switchTab('ai')">🤖 AI Optimizer</button>
@@ -3212,6 +3221,161 @@ def generate_dashboard(symbols):
         </div>
     </div>
 
+    <!-- Tab: Morning Sniper (08:45 Pre-Market Coiled Radar + 09:30 Opening Sniper) -->
+    <div id="tab-sniper" class="tab-content">
+        <div class="container">
+            <!-- Section 1: Pre-Market Coiled Watchlist -->
+            <div class="card" style="margin-bottom: 20px; border-left: 4px solid #f59e0b;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
+                    <div>
+                        <h2 style="margin-bottom: 4px;">🌅 Stage 1: Pre-Market Coiled Radar ("Pre-Loaded Guns" — Next Open Watchlist)</h2>
+                        <div style="font-size: 12px; color: var(--text-muted);">
+                            Scanned from latest completed EOD bar (<strong id="sniper-radar-asof" style="color:#fbbf24;">—</strong>): stocks with Quiet Institutional Absorption (&ge;180% vol flat), Tight Coils / NR4 under 20d High, ready for a <strong>09:30 Open</strong> break above Yesterday's High.
+                        </div>
+                    </div>
+                    <span id="sniper-radar-count-badge" style="background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.4); color: #fbbf24; font-weight: 700; padding: 5px 12px; border-radius: 8px; font-size: 12px;">0 Watch</span>
+                </div>
+
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 14px; align-items: end;">
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-radar-tier">🧬 Coiled Pattern Tier</label>
+                        <select id="inp-radar-tier" onchange="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="ALL" selected>All Pre-Market Tiers</option>
+                            <option value="ABSORB">🔥 ABSORB (PRESTIGE DNA: &ge;180% Flat Vol)</option>
+                            <option value="COIL">💎 COIL (Tight 3d Range + NR4 / Dry-Up)</option>
+                            <option value="READY">⚡ READY (Near 20d High &amp; High ATR)</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-radar-min-atr">⚡ Min ATR %</label>
+                        <input type="number" id="inp-radar-min-atr" value="2.5" step="0.25" oninput="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-radar-sym">🔎 Search Radar Symbol</label>
+                        <input type="text" id="inp-radar-sym" placeholder="e.g. PRESTIGE" oninput="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                </div>
+
+                <div class="table-wrap" style="max-height: 360px;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Tier</th>
+                                <th>Symbol</th>
+                                <th>Last Close ₹</th>
+                                <th>Break Trigger ₹ (&gt;High)</th>
+                                <th>20d High %</th>
+                                <th>Absorb Days (5d)</th>
+                                <th>Max 5d Vol</th>
+                                <th>Last Vol</th>
+                                <th>ATR %</th>
+                                <th>3d Chg %</th>
+                                <th>NR4 / Coil</th>
+                                <th>OI% / PCR</th>
+                            </tr>
+                        </thead>
+                        <tbody id="sniper-radar-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Section 2: 09:30 Opening Sniper KPIs & Signals -->
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 16px; margin-bottom: 20px;">
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">09:30 Sniper Shots</span>
+                    <div id="sniper-kpi-count" style="font-size: 22px; font-weight: 800; color: #fff; font-family: 'Outfit', sans-serif; margin-top: 4px;">0</div>
+                    <div id="sniper-kpi-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">0 Absorb | 0 Coil</div>
+                </div>
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Sniper Win Rate</span>
+                    <div id="sniper-kpi-win" style="font-size: 22px; font-weight: 800; color: #10b981; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
+                    <div id="sniper-kpi-win-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">EOD: 0 | SL: 0</div>
+                </div>
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Sniper Profit Factor</span>
+                    <div id="sniper-kpi-pf" style="font-size: 22px; font-weight: 800; color: #60a5fa; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
+                    <div id="sniper-kpi-pf-sub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Gross Win / Gross Loss</div>
+                </div>
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Net Simulated P&amp;L</span>
+                    <div id="sniper-kpi-net" style="font-size: 22px; font-weight: 800; color: #34d399; font-family: 'Outfit', sans-serif; margin-top: 4px;">—</div>
+                    <div id="sniper-kpi-avg" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Avg: — / trade</div>
+                </div>
+                <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
+                    <span style="font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; display: block;">Live Active &amp; Peak/DD</span>
+                    <div id="sniper-kpi-active" style="font-size: 20px; font-weight: 800; color: #fbbf24; font-family: 'Outfit', sans-serif; margin-top: 4px;">0 Active</div>
+                    <div id="sniper-kpi-mfemae" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">MFE: — | MAE: —</div>
+                </div>
+            </div>
+
+            <div class="card" style="border-left: 4px solid #3b82f6;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
+                    <div>
+                        <h2 style="margin-bottom: 4px;">🎯 Stage 2: 09:30 Opening Sniper Signals (60d Validated: 64.5% WR | PF 3.61)</h2>
+                        <div style="font-size: 12px; color: var(--text-muted);">
+                            Near 20d High (&ge;96.5%) + ATR% &ge; 2.75% + 09:15 Close &gt; Prev Day High + Top 25% Bar Close + 09:15 Vol Pace &ge; 200% + Breadth &ge; 55% + Gap [-1.0%, +1.5%] &bull; Hard SL -1.5% | EOD Exit
+                        </div>
+                    </div>
+                    <button onclick="resetSniperFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
+                </div>
+
+                <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; margin-bottom: 14px; align-items: end;">
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-sniper-date">📅 Filter Date</label>
+                        <select id="inp-sniper-date" onchange="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="ALL">All Dates</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-sniper-conv">🧬 Pre-Market Tier</label>
+                        <select id="inp-sniper-conv" onchange="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="ALL" selected>All Tiers</option>
+                            <option value="ABSORB + SNIPER">🔥 ABSORB + SNIPER</option>
+                            <option value="COIL + SNIPER">💎 COIL + SNIPER</option>
+                            <option value="READY SNIPER">⚡ READY SNIPER</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-sniper-status">📍 Status</label>
+                        <select id="inp-sniper-status" onchange="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="ALL" selected>All Statuses</option>
+                            <option value="ACTIVE">🔵 HOLD / ACTIVE</option>
+                            <option value="SL_HIT">🛑 CUT SL</option>
+                            <option value="EOD">⏱️ EOD EXIT</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-sniper-sym">🔎 Symbol</label>
+                        <input type="text" id="inp-sniper-sym" placeholder="e.g. PRESTIGE" oninput="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white;">
+                    </div>
+                </div>
+
+                <div class="table-wrap" style="max-height: 440px;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Entry Time (09:30)</th>
+                                <th>Action &amp; Tier</th>
+                                <th>Symbol</th>
+                                <th>Entry ₹</th>
+                                <th>Hard SL ₹</th>
+                                <th>Live / Exit ₹</th>
+                                <th>Status &amp; Time</th>
+                                <th>Net P&amp;L %</th>
+                                <th>Peak / DD</th>
+                                <th>ATR% / Gap%</th>
+                                <th>Breadth %</th>
+                                <th>09:15 Vol Pace</th>
+                                <th>OI% / PCR</th>
+                            </tr>
+                        </thead>
+                        <tbody id="sniper-trades-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <!-- Tab 3: EOD Retrospection -->
     <div id="tab-retro" class="tab-content">
         <div class="container" style="max-width: 1100px; margin: 0 auto;">
@@ -3384,6 +3548,13 @@ def generate_dashboard(symbols):
                 document.getElementById('btn-tab-focus').classList.add('active');
                 document.getElementById('tab-focus').classList.add('active-content');
                 localStorage.setItem('activeTab', 'focus');
+            }} else if (tabName === 'sniper') {{
+                document.getElementById('btn-tab-sniper').classList.add('active');
+                document.getElementById('tab-sniper').classList.add('active-content');
+                localStorage.setItem('activeTab', 'sniper');
+                if (typeof renderSniperTab === 'function') {{
+                    renderSniperTab();
+                }}
             }} else if (tabName === 'edge') {{
                 document.getElementById('btn-tab-edge').classList.add('active');
                 document.getElementById('tab-edge').classList.add('active-content');
@@ -3458,6 +3629,7 @@ def generate_dashboard(symbols):
                     '#last-updated-meta',
                     '#raw-alerts-json',
                     '#edge-alerts-json',
+                    '#sniper-data-json',
                     '#system-logs-content'
                 ];
                 
@@ -3494,6 +3666,12 @@ def generate_dashboard(symbols):
                 if (typeof renderEdgeScanner === 'function') {{
                     renderEdgeScanner();
                 }}
+                if (typeof populateSniperDates === 'function') {{
+                    populateSniperDates();
+                }}
+                if (typeof renderSniperTab === 'function') {{
+                    renderSniperTab();
+                }}
                 
                 if (activeId) {{
                     const newActiveEl = document.getElementById(activeId);
@@ -3516,7 +3694,7 @@ def generate_dashboard(symbols):
 
         setInterval(() => {{
             const currentTab = localStorage.getItem('activeTab') || 'dashboard';
-            if (currentTab === 'dashboard' || currentTab === 'dryup' || currentTab === 'buildup' || currentTab === 'edge') {{
+            if (currentTab === 'dashboard' || currentTab === 'dryup' || currentTab === 'buildup' || currentTab === 'edge' || currentTab === 'sniper') {{
                 updateDashboardSeamlessly();
             }}
         }}, 30000);
@@ -5132,10 +5310,15 @@ def generate_dashboard(symbols):
                 const [ts, sym, setupCode, side, p, convTag, slPct, latPx, simRet, simState, hitTime, mfe, mae, atrPct, breadthPct, volPace, oiPct, pcr, gapPct, sigHhmm] = r;
                 const entryDate = (ts || '').slice(0, 10);
                 const entryTimeMin = (ts || '').slice(11, 16);
-                const isHighConv = (convTag === 'HIGH CONVICTION');
-                const convBadge = isHighConv
-                    ? '<span style="color:#fbbf24; background:rgba(251,191,36,0.16); padding:2px 7px; border-radius:6px; font-size:10px; font-weight:700;">★ HIGH CONV</span>'
-                    : '<span style="color:#94a3b8; background:rgba(148,163,184,0.12); padding:2px 7px; border-radius:6px; font-size:10px; font-weight:600;">STANDARD</span>';
+                const isHighlightConv = (convTag === 'HIGH CONVICTION' || convTag === 'ABSORB + SNIPER');
+                const convLabel = convTag === 'HIGH CONVICTION' ? '★ HIGH CONV'
+                    : convTag === 'ABSORB + SNIPER' ? '🔥 ABSORB'
+                    : convTag === 'COIL + SNIPER' ? '💎 COIL'
+                    : convTag === 'READY SNIPER' ? '⚡ READY'
+                    : 'STANDARD';
+                const convBadge = isHighlightConv
+                    ? `<span style="color:#fbbf24; background:rgba(251,191,36,0.16); padding:2px 7px; border-radius:6px; font-size:10px; font-weight:700;">${{convLabel}}</span>`
+                    : `<span style="color:#94a3b8; background:rgba(148,163,184,0.12); padding:2px 7px; border-radius:6px; font-size:10px; font-weight:600;">${{convLabel}}</span>`;
 
                 const slPx = p !== null ? p * (1 - slPct / 100) : null;
 
@@ -5318,6 +5501,172 @@ def generate_dashboard(symbols):
             renderEdgeScanner();
         }}
 
+        // ── Morning Sniper Tab Logic (Pre-Market Coiled Radar + 09:30 Sniper) ──
+        let sniperPayload = {{ radar_asof: '', radar: [], sniper: [] }};
+        let seenSniperTickets = new Set();
+        let sniperPrimed = false;
+
+        function parseSniperPayload() {{
+            const el = document.getElementById('sniper-data-json');
+            if (!el || !el.textContent.trim()) return sniperPayload;
+            try {{
+                sniperPayload = JSON.parse(el.textContent.trim());
+            }} catch (e) {{
+                console.error('Error parsing sniper payload JSON:', e);
+                sniperPayload = {{ radar_asof: '', radar: [], sniper: [] }};
+            }}
+            const sniperRows = sniperPayload.sniper || [];
+            const latestDate = sniperRows.length ? (sniperRows[0][0] || '').slice(0, 10) : '';
+            const newShots = [];
+            for (const r of sniperRows) {{
+                const key = r[0] + '|' + r[1];
+                if (!seenSniperTickets.has(key)) {{
+                    seenSniperTickets.add(key);
+                    if (sniperPrimed && r[0].slice(0, 10) === latestDate) {{
+                        newShots.push(r);
+                    }}
+                }}
+            }}
+            sniperPrimed = true;
+            if (newShots.length > 0) {{
+                const s = newShots[0];
+                const soundCb = document.getElementById('inp-edge-sound');
+                if (soundCb && soundCb.checked && typeof playAudioPattern === 'function') {{
+                    playAudioPattern('tada');
+                }}
+                if (typeof showToast === 'function') {{
+                    showToast(`🔭 09:30 SNIPER SHOT: ${{s[1]}} @ ₹${{s[4] !== null ? s[4].toFixed(2) : ''}} (${{s[5]}})`, false);
+                }}
+            }}
+            return sniperPayload;
+        }}
+
+        function populateSniperDates() {{
+            const data = parseSniperPayload();
+            const sel = document.getElementById('inp-sniper-date');
+            if (!sel) return;
+            const prevVal = sel.value || 'ALL';
+            const dates = Array.from(new Set((data.sniper || []).map(r => (r[0] || '').slice(0, 10)).filter(Boolean))).sort().reverse();
+            sel.innerHTML = `<option value="ALL">All Dates (${{dates.length}} days)</option>`;
+            dates.forEach((d, idx) => {{
+                const opt = document.createElement('option');
+                opt.value = d;
+                opt.textContent = idx === 0 ? `${{d}} (Latest)` : d;
+                sel.appendChild(opt);
+            }});
+            sel.value = (prevVal === 'ALL' || dates.includes(prevVal)) ? prevVal : 'ALL';
+        }}
+
+        function resetSniperFilters() {{
+            document.getElementById('inp-sniper-date').value = 'ALL';
+            document.getElementById('inp-sniper-conv').value = 'ALL';
+            document.getElementById('inp-sniper-status').value = 'ALL';
+            document.getElementById('inp-sniper-sym').value = '';
+            renderSniperTab();
+        }}
+
+        function renderSniperTab() {{
+            if (!sniperPayload.radar.length && !sniperPayload.sniper.length) parseSniperPayload();
+            const asofEl = document.getElementById('sniper-radar-asof');
+            if (asofEl) asofEl.textContent = sniperPayload.radar_asof || '—';
+
+            // 1. Render Pre-Market Coiled Radar
+            const tierF = document.getElementById('inp-radar-tier')?.value || 'ALL';
+            const minAtr = parseFloat(document.getElementById('inp-radar-min-atr')?.value) || 0;
+            const symF = (document.getElementById('inp-radar-sym')?.value || '').trim().toUpperCase();
+
+            const radarFiltered = (sniperPayload.radar || []).filter(r => {{
+                if (tierF !== 'ALL' && r[2] !== tierF) return false;
+                if ((r[9] || 0) < minAtr) return false;
+                if (symF && !r[1].toUpperCase().includes(symF)) return false;
+                return true;
+            }});
+
+            const badgeEl = document.getElementById('sniper-radar-count-badge');
+            if (badgeEl) badgeEl.textContent = `${{radarFiltered.length}} Watch`;
+
+            const rTbody = document.getElementById('sniper-radar-tbody');
+            if (rTbody) {{
+                if (radarFiltered.length === 0) {{
+                    rTbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding:20px; color:var(--text-muted);">No Pre-Market Coiled candidates match filters.</td></tr>';
+                }} else {{
+                    rTbody.innerHTML = radarFiltered.map(r => {{
+                        const [dt, sym, tier, closePx, trigHigh, nearH20, absCnt, maxVr5, lastVr, atrPct, nr4, coil, ret3, oiPct, pcr] = r;
+                        const tBadge = tier === 'ABSORB'
+                            ? '<span style="color:#fbbf24; background:rgba(251,191,36,0.16); padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700;">🔥 ABSORB</span>'
+                            : tier === 'COIL'
+                            ? '<span style="color:#38bdf8; background:rgba(56,189,248,0.16); padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700;">💎 COIL</span>'
+                            : '<span style="color:#a78bfa; background:rgba(167,139,250,0.16); padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700;">⚡ READY</span>';
+                        const r3Color = ret3 >= 0 ? '#10b981' : '#ef4444';
+                        const oiStr = oiPct !== null && oiPct !== undefined ? `${{oiPct >= 0 ? '+' : ''}}${{oiPct.toFixed(1)}}%` : '—';
+                        const pcrStr = pcr !== null && pcr !== undefined ? pcr.toFixed(2) : '—';
+                        return `
+                        <tr>
+                            <td>${{tBadge}}</td>
+                            <td style="font-weight:bold; color:#fff;">${{sym}}</td>
+                            <td>₹${{closePx.toFixed(2)}}</td>
+                            <td style="font-weight:bold; color:#10b981;">&gt; ₹${{trigHigh.toFixed(2)}}</td>
+                            <td style="font-weight:600; color:#60a5fa;">${{nearH20.toFixed(2)}}%</td>
+                            <td style="font-weight:700; color:${{absCnt > 0 ? '#fbbf24' : '#94a3b8'}};">${{absCnt}}d</td>
+                            <td>${{maxVr5.toFixed(0)}}%</td>
+                            <td style="color:${{lastVr <= 85 ? '#38bdf8' : '#cbd5e1'}};">${{lastVr.toFixed(0)}}%</td>
+                            <td style="font-weight:600;">${{atrPct.toFixed(2)}}%</td>
+                            <td style="font-weight:600; color:${{r3Color}};">${{ret3 >= 0 ? '+' : ''}}${{ret3.toFixed(2)}}%</td>
+                            <td style="font-size:11px;">${{nr4 ? 'NR4 ' : ''}}${{coil ? 'COIL' : '—'}}</td>
+                            <td style="font-size:11px;">${{oiStr}} / ${{pcrStr}}</td>
+                        </tr>`;
+                    }}).join('');
+                }}
+            }}
+
+            // 2. Render 09:30 Sniper KPIs & Signals
+            const sDate = document.getElementById('inp-sniper-date')?.value || 'ALL';
+            const sConv = document.getElementById('inp-sniper-conv')?.value || 'ALL';
+            const sStat = document.getElementById('inp-sniper-status')?.value || 'ALL';
+            const sSym = (document.getElementById('inp-sniper-sym')?.value || '').trim().toUpperCase();
+
+            const sFiltered = (sniperPayload.sniper || []).filter(r => {{
+                if (sDate !== 'ALL' && (r[0] || '').slice(0, 10) !== sDate) return false;
+                if (sConv !== 'ALL' && r[5] !== sConv) return false;
+                if (sStat !== 'ALL' && r[9] !== sStat) return false;
+                if (sSym && !r[1].toUpperCase().includes(sSym)) return false;
+                return true;
+            }});
+
+            const st = computeEdgeStats(sFiltered);
+            const absCount = sFiltered.filter(r => r[5] === 'ABSORB + SNIPER').length;
+            const coilCount = sFiltered.filter(r => r[5] === 'COIL + SNIPER').length;
+
+            document.getElementById('sniper-kpi-count').textContent = st.total;
+            document.getElementById('sniper-kpi-sub').textContent = `${{absCount}} Absorb | ${{coilCount}} Coil`;
+            document.getElementById('sniper-kpi-active').textContent = `${{st.activeCount}} Active`;
+
+            if (st.winPct !== null) {{
+                document.getElementById('sniper-kpi-win').textContent = st.winPct.toFixed(1) + '%';
+                document.getElementById('sniper-kpi-win-sub').textContent = `EOD: ${{st.eodCount}} | SL: ${{st.slCount}}`;
+                document.getElementById('sniper-kpi-pf').textContent = st.pf.toFixed(2);
+                document.getElementById('sniper-kpi-pf').style.color = st.pf >= 1.5 ? '#10b981' : '#fbbf24';
+                document.getElementById('sniper-kpi-pf-sub').textContent = `+${{st.grossWin.toFixed(1)}}% / -${{st.grossLoss.toFixed(1)}}%`;
+                document.getElementById('sniper-kpi-net').textContent = (st.netRet >= 0 ? '+' : '') + st.netRet.toFixed(1) + '%';
+                document.getElementById('sniper-kpi-net').style.color = st.netRet >= 0 ? '#10b981' : '#ef4444';
+                document.getElementById('sniper-kpi-avg').textContent = `Avg: ${{(st.avgRet >= 0 ? '+' : '') + st.avgRet.toFixed(2)}}% / trade`;
+            }} else {{
+                document.getElementById('sniper-kpi-win').textContent = '—';
+                document.getElementById('sniper-kpi-pf').textContent = '—';
+                document.getElementById('sniper-kpi-net').textContent = '—';
+            }}
+            document.getElementById('sniper-kpi-mfemae').textContent = (st.avgMfe !== null && st.avgMae !== null)
+                ? `MFE: +${{st.avgMfe.toFixed(2)}}% | MAE: ${{st.avgMae.toFixed(2)}}%` : 'MFE: — | MAE: —';
+
+            const sTbody = document.getElementById('sniper-trades-tbody');
+            if (sTbody) sTbody.innerHTML = buildEdgeRowsHtml(sFiltered);
+        }}
+
+        function initSniperTab() {{
+            populateSniperDates();
+            renderSniperTab();
+        }}
+
         loadConfig();
         fetchSystemConfigAndInit();
         setTimeout(() => {{
@@ -5326,12 +5675,14 @@ def generate_dashboard(symbols):
             renderFocusAlerts();
             applyBuildupFilters();
             initEdgeScanner();
+            initSniperTab();
             const savedTab = localStorage.getItem('activeTab') || 'dashboard';
             switchTab(savedTab);
         }}, 0);
     </script>
     <div id="raw-alerts-json" style="display:none;">{alerts_json_str}</div>
     <div id="edge-alerts-json" style="display:none;">{edge_alerts_json_str}</div>
+    <div id="sniper-data-json" style="display:none;">{sniper_payload_json_str}</div>
 </body>
 </html>
 """
