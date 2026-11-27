@@ -20,6 +20,7 @@ import pandas as pd
 
 SKILL_ROOT = Path("/Users/sree/.agents/skills/fno-algo-decoder")
 DATA_DIR = Path("/Users/sree/macd_momentum_tracker/research/data")
+VOL_RATIOS_PATH = Path("/Users/sree/macd_momentum_tracker/vol_ratios.json")
 
 if str(SKILL_ROOT) not in sys.path:
     sys.path.insert(0, str(SKILL_ROOT))
@@ -28,6 +29,127 @@ from lib.archetypes import ARCHETYPES
 from lib.indicators import compute_macd, compute_rsi
 
 _BASELINE_CACHE: Dict[str, Any] = {"mtime": None, "data": None}
+
+_BUCKET_STYLES: Dict[str, Tuple[str, str]] = {
+    "BUCKET_A_SHAKEOUT_ACCUMULATION": ("A · Shakeout CE", "#10b981"),
+    "BUCKET_B_DISTRIBUTION_TRAP": ("B · Dist Trap PE", "#f87171"),
+    "BUCKET_C_COIL_BLEED": ("C · Coil Bleed PE", "#fb923c"),
+    "BUCKET_D_MOMENTUM_BREAKOUT": ("D · ORB / Trend", "#60a5fa"),
+    "BUCKET_E_MEAN_REVERSION": ("E · Mean Rev", "#c084fc"),
+}
+
+
+def _load_bucket_meta() -> Dict[str, Dict[str, str]]:
+    """Load psychology metadata from fno-algo-decoder/config/buckets.json."""
+    out: Dict[str, Dict[str, str]] = {}
+    cfg_path = SKILL_ROOT / "config" / "buckets.json"
+    try:
+        data = json.loads(cfg_path.read_text()) if cfg_path.exists() else {}
+        for k, v in data.get("buckets", {}).items():
+            short, col = _BUCKET_STYLES.get(k, (k, "#9ca3af"))
+            out[k] = {"short": short, "color": col, "title": v.get("title", k), "psychology": v.get("psychology", "")}
+    except Exception:
+        pass
+    for k, (short, col) in _BUCKET_STYLES.items():
+        out.setdefault(k, {"short": short, "color": col, "title": short, "psychology": ""})
+    return out
+
+
+_RULE_TOKENS_ORDER = (
+    "p_uw", "p_body", "p_ret3", "p_ret1", "p_cmf5", "p_cmf20", "p_obv_z20", "p_vr10",
+    "p_bbw", "p_z_ema20", "p_rng_atr", "p_lw", "p_rsi14", "p_n_rsi14", "p_macd_hist",
+    "p_consec_dn", "p_oi_5d", "p_h20_rat", "p_inside", "gap_pct", "b0_pos", "b0_vp",
+    "b0_ret", "b0_vwap_d", "b01_pos", "b1_vwap_d", "n_b0_ret",
+)
+
+
+def _format_triggered_vals(rule_text: str, row_map: Dict[str, Any]) -> str:
+    """Render actual feature values that satisfied an archetype condition."""
+    parts: List[str] = []
+    for tok in _RULE_TOKENS_ORDER:
+        if tok not in rule_text or tok not in row_map:
+            continue
+        val = row_map[tok]
+        if val is None or (isinstance(val, float) and np.isnan(val)):
+            continue
+        if isinstance(val, (bool, np.bool_)):
+            parts.append(f"{tok}={bool(val)}")
+        elif tok in ("p_vr10", "b0_vp"):
+            parts.append(f"{tok}={float(val):.0f}%")
+        elif tok == "p_consec_dn":
+            parts.append(f"{tok}={int(val)}")
+        else:
+            parts.append(f"{tok}={float(val):+.2f}" if tok in ("p_body", "p_cmf5", "p_cmf20", "p_obv_z20", "p_z_ema20", "p_ret1", "p_ret3", "p_oi_5d", "gap_pct", "b0_ret", "n_b0_ret") else f"{tok}={float(val):.2f}")
+    return " | ".join(parts[:4]) if parts else "Condition Met"
+
+
+def _assess_multi_skill_action(
+    arch: Any,
+    d_dir: str,
+    win_str: str,
+    action_mode: str,
+    vol_ratio: Optional[float],
+    rng_pct: Optional[float],
+    live_chg: Optional[float],
+    live_oi: Optional[float],
+    oos_pf: Optional[float],
+    st60_pf: float,
+) -> Dict[str, Any]:
+    """Synthesize concrete trading action from fno-algo-decoder + oi-intraday-monitor + volume-dryup-scanner."""
+    # 1. OI Intraday Monitor thresholds (exact rules from oi-intraday-monitor/SKILL.md)
+    oi_tag, oi_confirms, oi_conflicts = "OI: Wait Live", False, False
+    if live_oi is not None and live_chg is not None:
+        if live_oi > 3.0 and live_chg > 0.5:
+            oi_tag, oi_confirms, oi_conflicts = f"🔥 Strong Long Buildup ({live_oi:+.1f}%)", d_dir == "CE", d_dir == "PE"
+        elif live_oi > 3.0 and live_chg < -0.5:
+            oi_tag, oi_confirms, oi_conflicts = f"🔥 Strong Short Buildup ({live_oi:+.1f}%)", d_dir == "PE", d_dir == "CE"
+        elif live_oi > 1.5 and live_chg > 0.3:
+            oi_tag, oi_confirms, oi_conflicts = f"🟢 Long Buildup ({live_oi:+.1f}%)", d_dir == "CE", d_dir == "PE"
+        elif live_oi > 1.5 and live_chg < -0.3:
+            oi_tag, oi_confirms, oi_conflicts = f"🔴 Short Buildup ({live_oi:+.1f}%)", d_dir == "PE", d_dir == "CE"
+        elif live_oi < -2.0 and live_chg > 0.5:
+            oi_tag, oi_confirms, oi_conflicts = f"🔵 Short Covering ({live_oi:+.1f}%)", d_dir == "CE", False
+        elif live_oi < -2.0 and live_chg < -0.3:
+            oi_tag, oi_confirms, oi_conflicts = f"🟡 Long Unwinding ({live_oi:+.1f}%)", d_dir == "PE", False
+        else:
+            oi_tag = f"⚪ OI Flat ({live_oi:+.1f}%)"
+
+    # 2. Volume Dry-up Scanner thresholds (< 50% of 10d avg + tight range < 1.5%) vs Surge >= 110%
+    vol_tag, vol_confirms = "Vol: Normal", False
+    if vol_ratio is not None and not np.isnan(vol_ratio):
+        if vol_ratio < 50.0:
+            coil_note = " + Tight Coil" if (rng_pct is not None and rng_pct < 1.5) else ""
+            vol_tag = f"🟡 Dry-up {vol_ratio:.0f}%{coil_note}"
+            vol_confirms = arch.bucket in ("BUCKET_C_COIL_BLEED", "BUCKET_D_MOMENTUM_BREAKOUT")
+        elif vol_ratio >= 110.0:
+            vol_tag = f"⚡ Vol Surge {vol_ratio:.0f}%"
+            vol_confirms = arch.bucket in ("BUCKET_A_SHAKEOUT_ACCUMULATION", "BUCKET_D_MOMENTUM_BREAKOUT", "BUCKET_B_DISTRIBUTION_TRAP")
+        else:
+            vol_tag = f"Vol {vol_ratio:.0f}% 10D"
+
+    eff_pf = oos_pf if oos_pf is not None else st60_pf
+    strike = "ATM or 0.60Δ ITM" if eff_pf >= 2.0 else "0.65–0.70Δ ITM"
+    tp_txt = f"TP {arch.tp_pct:.1f}%" if arch.tp_pct else "Trail 15:15 EOD"
+    verb = f"BUY {d_dir} @ {win_str}"
+
+    if oi_conflicts:
+        conf_badge, conf_col, conf_flag = "⚠️ COUNTER-OI (Half Size)", "#fbbf24", 0
+    elif oi_confirms or vol_confirms:
+        conf_badge, conf_col, conf_flag = "✅ SKILL CONFIRMED", "#34d399", 1
+    elif action_mode == "ACTIVE_TODAY":
+        conf_badge, conf_col, conf_flag = "🎯 ALGO ACTIVE", "#60a5fa", 0
+    else:
+        conf_badge, conf_col, conf_flag = "⏳ ARMED NEXT OPEN", "#a7f3d0", 0
+
+    return {
+        "action_call": f"{verb} ({strike})",
+        "exec_plan": f"SL {arch.sl_atr_mult:.2f}×ATR | 50%@+1%→Cost | {tp_txt}",
+        "oi_tag": oi_tag,
+        "vol_tag": vol_tag,
+        "conf_badge": conf_badge,
+        "conf_col": conf_col,
+        "skill_confirmed": conf_flag,
+    }
 
 
 def _arch_is_pure_premarket(rule_text: str) -> bool:
@@ -39,7 +161,7 @@ def _arch_is_pure_premarket(rule_text: str) -> bool:
 def _arch_intra_tokens(rule_text: str) -> bool:
     """True when an archetype uses ONLY intraday opening features (no prior daily gate)."""
     daily_tokens = (
-        "p_vr10", "p_lw", "p_rng_atr", "p_consec_dn", "p_cmf", "p_obv", "p_oi_5d",
+        "p_vr10", "p_lw", "p_uw", "p_body", "p_ret3", "p_rng_atr", "p_consec_dn", "p_cmf", "p_obv", "p_oi_5d",
         "p_macd_hist", "p_n_rsi14", "p_h20_rat", "p_rsi14", "p_bbw", "p_inside", "p_z_ema20", "p_ret1",
     )
     return not any(tok in rule_text for tok in daily_tokens)
@@ -245,6 +367,11 @@ def _build_baseline_cache(stock_syms: List[str], df15: pd.DataFrame, df1d: pd.Da
             except Exception:
                 pass
 
+        o = d1["Open"]
+        rng_safe = rng.replace(0, np.nan)
+        uw_s = (h - np.maximum(o, c)) / rng_safe
+        body_s = (c - o) / rng_safe
+        ret3 = c.pct_change(3) * 100.0
         feat = pd.DataFrame({
             "date": d1["date"].values,
             "prev_close": prev_c.values,
@@ -257,10 +384,13 @@ def _build_baseline_cache(stock_syms: List[str], df15: pd.DataFrame, df1d: pd.Da
             "p_cmf20": cmf20.shift(1).values,
             "p_obv_z20": obv_z20.shift(1).values,
             "p_lw": lw_s.shift(1).values,
+            "p_uw": uw_s.shift(1).values,
+            "p_body": body_s.shift(1).values,
             "p_rsi14": rsi14.shift(1).values,
             "p_macd_hist": (macd_hist / c * 100.0).shift(1).values,
             "p_consec_dn": consec_dn.shift(1).values,
             "p_ret1": ret1.shift(1).values,
+            "p_ret3": ret3.shift(1).values,
             "p_h20_rat": h20_rat.shift(1).values,
             "p_inside": inside_s.shift(1).values,
         })
@@ -312,10 +442,13 @@ def _build_baseline_cache(stock_syms: List[str], df15: pd.DataFrame, df1d: pd.Da
             "p_cmf20": float(cmf20.iloc[-1]) if not pd.isna(cmf20.iloc[-1]) else np.nan,
             "p_obv_z20": float(obv_z20.iloc[-1]) if not pd.isna(obv_z20.iloc[-1]) else np.nan,
             "p_lw": float(lw_s.iloc[-1]) if not pd.isna(lw_s.iloc[-1]) else 0.0,
+            "p_uw": float(uw_s.iloc[-1]) if not pd.isna(uw_s.iloc[-1]) else np.nan,
+            "p_body": float(body_s.iloc[-1]) if not pd.isna(body_s.iloc[-1]) else np.nan,
             "p_rsi14": float(rsi14.iloc[-1]) if not pd.isna(rsi14.iloc[-1]) else np.nan,
             "p_macd_hist": float((macd_hist / c * 100.0).iloc[-1]) if not pd.isna(macd_hist.iloc[-1]) and cur_c > 0 else np.nan,
             "p_consec_dn": int(consec_dn.iloc[-1]),
             "p_ret1": float(ret1.iloc[-1]) if not pd.isna(ret1.iloc[-1]) else np.nan,
+            "p_ret3": float(ret3.iloc[-1]) if not pd.isna(ret3.iloc[-1]) else np.nan,
             "p_h20_rat": float(h20_rat.iloc[-1]) if not pd.isna(h20_rat.iloc[-1]) else np.nan,
             "p_inside": bool(inside_s.iloc[-1]),
             "p_oi_5d": cur_oi5d,
@@ -347,6 +480,8 @@ def _build_baseline_cache(stock_syms: List[str], df15: pd.DataFrame, df1d: pd.Da
             "next_row": next_row,
             "cur_close": cur_c,
             "cur_atr": cur_atr,
+            "cur_vr10": float(vr10.iloc[-1]) if not pd.isna(vr10.iloc[-1]) else np.nan,
+            "cur_rng_pct": float(((h - l) / c.replace(0, np.nan) * 100.0).iloc[-1]) if cur_c > 0 else np.nan,
             "active_today_map": active_today_map,
             "stats60_map": stats60_map,
             "last_1d": str(d1["date"].iloc[-1]),
@@ -420,6 +555,14 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
         except Exception:
             pass
 
+    vol_ratios_cache: Dict[str, Any] = {}
+    if VOL_RATIOS_PATH.exists():
+        try:
+            vol_ratios_cache = json.loads(VOL_RATIOS_PATH.read_text())
+        except Exception:
+            pass
+    bucket_meta = _load_bucket_meta()
+
     items: List[Dict[str, Any]] = []
     for entry in per_sym:
         csym = entry["symbol"]
@@ -430,8 +573,20 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
         live_inf = live_map.get(csym, {})
         live_px = live_inf.get("price") or entry["cur_close"]
         live_oi = live_inf.get("oi_pct")
+        live_chg = live_inf.get("chg")
         cur_atr = entry["cur_atr"]
         today_dt = str(sess.iloc[-1]["date"])
+        today_row_map = sess.iloc[-1].to_dict()
+        next_row_map = next_row.iloc[0].to_dict()
+
+        live_vol, live_avgv = live_inf.get("vol"), live_inf.get("avgv")
+        if live_vol and live_avgv and live_avgv > 0:
+            cur_vr = float(live_vol) / float(live_avgv) * 100.0
+        else:
+            vr_obj = vol_ratios_cache.get(f"NSE:{csym}", {})
+            cur_vr = entry.get("cur_vr10")
+            if (cur_vr is None or np.isnan(cur_vr)) and isinstance(vr_obj, dict) and vr_obj.get("ratio_15m") is not None:
+                cur_vr = float(vr_obj["ratio_15m"])
 
         for arch in ARCHETYPES:
             d_dir = "CE" if arch.direction == "LONG" else "PE"
@@ -456,6 +611,7 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
             dos = dossier_lookup.get((csym, arch.name))
             is_3y = dos is not None
             dos_pwr = float(dos["partial_all"]["wr"]) if dos else None
+            dos_oos_pf = float(dos["oos"]["pf"]) if dos else None
             proven70 = (is_3y and dos_pwr >= 70.0) or (st60["n"] >= 4 and st60["pwr"] >= 70.0 and st60["pf"] >= 1.50)
             proven60 = (is_3y) or (st60["n"] >= 4 and st60["pwr"] >= 60.0 and st60["pf"] >= 1.30)
 
@@ -488,13 +644,31 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
                     tp_px = ref_px * (1.0 - arch.tp_pct / 100.0) if arch.tp_pct else None
 
             action_mode = "ACTIVE_TODAY" if today_active else "ARMED_NEXT"
+            bkt_info = bucket_meta.get(arch.bucket, {"short": arch.bucket, "color": "#9ca3af"})
+            cond_vals = _format_triggered_vals(arch.rule_text, today_row_map if today_active else next_row_map)
+            act_meta = _assess_multi_skill_action(
+                arch, d_dir, win_str, action_mode, cur_vr, entry.get("cur_rng_pct"),
+                live_chg if live_date == today_dt else None,
+                live_oi if live_date == today_dt else None,
+                dos_oos_pf, float(st60["pf"]),
+            )
             items.append({
                 "symbol": csym,
                 "archetype": arch.name,
+                "bucket": arch.bucket,
+                "bucket_short": bkt_info["short"],
+                "bucket_color": bkt_info["color"],
                 "direction": d_dir,
                 "window": win_str,
                 "rule": arch.rule_text,
-                "sl_tp": f"SL {arch.sl_atr_mult:.2f} ATR" + (f" | TP {arch.tp_pct:.1f}%" if arch.tp_pct else " | EOD Trail"),
+                "cond_vals": cond_vals,
+                "sl_tp": act_meta["exec_plan"],
+                "action_call": act_meta["action_call"],
+                "oi_tag": act_meta["oi_tag"],
+                "vol_tag": act_meta["vol_tag"],
+                "conf_badge": act_meta["conf_badge"],
+                "conf_col": act_meta["conf_col"],
+                "skill_confirmed": act_meta["skill_confirmed"],
                 "action_mode": action_mode,
                 "today_dt": today_dt,
                 "ref_px": round(ref_px, 2) if ref_px else None,
@@ -520,8 +694,8 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
         0 if x["proven70"] else 1,
         0 if x["action_mode"] == "ACTIVE_TODAY" else 1,
         0 if x["is_3y"] else 1,
-        -float(x["st60_pwr"]),
-        -float(x["st60_pf"]),
+        -float(x["dos_pwr"] if x["dos_pwr"] is not None else x["st60_pwr"]),
+        -float(x["dos_oos_pf"] if x["dos_oos_pf"] is not None else x["st60_pf"]),
     ))
 
     asof_str = f"{live_date or base['latest_1d'] or base['latest_15m']} {live_hhmm}".strip()
@@ -531,6 +705,8 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
         "scanned": len(per_sym),
         "asof": asof_str,
         "nifty_rsi": nifty_rsi,
+        "dossier_tracks": len(dossier_lookup),
+        "archetype_count": len(ARCHETYPES),
     }
 
 
@@ -554,6 +730,7 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
     items_70 = [x for x in items if x["proven70"]]
     act_70 = sum(1 for x in items_70 if x["action_mode"] == "ACTIVE_TODAY")
     arm_70 = sum(1 for x in items_70 if x["action_mode"] == "ARMED_NEXT")
+    conf_70 = sum(1 for x in items_70 if x["skill_confirmed"] == 1)
 
     rows_html = ""
     for x in items:
@@ -580,89 +757,105 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
 
         tp_str = f"₹{x['tp_px']}" if x["tp_px"] else "EOD Trail"
         oi_txt = f" | OI {x['oi_pct']:+.1f}%" if x["oi_pct"] is not None else ""
+        bkt_badge = f'<span class="badge" style="background:rgba(59,130,246,0.16); color:{x["bucket_color"]}; border:1px solid {x["bucket_color"]}; font-size:10px;">{html.escape(x["bucket_short"])}</span>'
+        conf_html = f'<span style="font-size:10px; font-weight:700; color:{x["conf_col"]};">{html.escape(x["conf_badge"])}</span>'
 
         init_style = "" if x["proven70"] else ' style="display:none;"'
         rows_html += f"""
-        <tr class="action-scan-row" data-sym="{html.escape(x['symbol'])}" data-dir="{html.escape(x['direction'])}" data-mode="{html.escape(x['action_mode'])}" data-p70="{1 if x['proven70'] else 0}"{init_style}>
-            <td style="font-weight:800; color:#fff; font-size:14px;">{html.escape(x['symbol'])}<br><span style="font-size:10px; color:#9ca3af;">ATR {_fmt(x['atr_pct'], '%', 2)}{oi_txt}</span></td>
-            <td>{st_badge}</td>
-            <td>{dir_badge}</td>
+        <tr class="action-scan-row" data-sym="{html.escape(x['symbol'])}" data-dir="{html.escape(x['direction'])}" data-mode="{html.escape(x['action_mode'])}" data-bucket="{html.escape(x['bucket'])}" data-conf="{x['skill_confirmed']}" data-p70="{1 if x['proven70'] else 0}"{init_style}>
+            <td style="font-weight:800; color:#fff; font-size:14px;">{html.escape(x['symbol'])}<br>{bkt_badge}<br><span style="font-size:10px; color:#9ca3af;">ATR {_fmt(x['atr_pct'], '%', 2)}{oi_txt}</span></td>
+            <td>{st_badge}<br>{conf_html}</td>
+            <td style="font-size:11px; white-space:normal; min-width:170px;">{dir_badge}<br><strong style="color:#fff;">{html.escape(x['action_call'])}</strong><br><span style="font-size:10px; color:#93c5fd;">{html.escape(x['oi_tag'])} &bull; {html.escape(x['vol_tag'])}</span></td>
             <td style="font-size:12px;">Entry: <strong style="color:#fff;">₹{_fmt(x['ref_px'], '', 2)}</strong><br><span style="font-size:10px; color:#93c5fd;">Live: ₹{_fmt(x['live_px'], '', 2)} ({pnl_html})</span></td>
             <td style="font-size:12px;"><span style="color:#f87171;">SL: ₹{_fmt(x['sl_px'], '', 2)}</span><br><span style="color:#34d399;">50%@+1%: ₹{_fmt(x['p1_px'], '', 2)} | TP: {tp_str}</span></td>
-            <td style="font-size:11px; white-space:normal; min-width:220px;"><strong style="color:#fff;">{html.escape(x['archetype'])}</strong><br><code>{html.escape(x['rule'])}</code></td>
+            <td style="font-size:11px; white-space:normal; min-width:225px;"><strong style="color:#fff;">{html.escape(x['archetype'])}</strong><br><code>{html.escape(x['rule'])}</code><br><span style="color:#fcd34d;">Match: {html.escape(x['cond_vals'])}</span></td>
             <td style="font-size:12px; white-space:normal;">{proof_badge}60d: <strong style="color:{wr_col};">{x['st60_wr']}% &rarr; {x['st60_pwr']}%</strong><br><span style="font-size:10px; color:#9ca3af;">n={x['st60_n']} | PF={x['st60_pf']}</span></td>
         </tr>
         """
 
+    arch_cnt = scan.get("archetype_count", len(ARCHETYPES))
+    track_cnt = scan.get("dossier_tracks", len(dossier_lookup))
     html_out = f"""
-    <div id="decoder-tab-root" class="container" style="max-width: 1450px; margin: 0 auto;">
+    <div id="decoder-tab-root" class="container" style="max-width: 1480px; margin: 0 auto;">
         <!-- Action Indicator Header -->
         <div class="card" style="margin-bottom: 16px; border-left: 5px solid #10b981; background: linear-gradient(135deg, rgba(16,185,129,0.12), rgba(15,23,42,0.92));">
             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
                 <div>
-                    <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.08em; color:#34d399; font-weight:700; margin-bottom:4px;">⚡ Background Institutional Scanner &mdash; Powered by fno-algo-decoder (31 Archetypes)</div>
-                    <h2 style="margin-bottom:4px; font-size:20px;">70%+ Proven Action List (All {scan.get('scanned', 0)} F&amp;O Futures)</h2>
+                    <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.08em; color:#34d399; font-weight:700; margin-bottom:4px;">⚡ Multi-Skill Background Scanner &mdash; fno-algo-decoder ({arch_cnt} Archetypes / {track_cnt} 3Y Tracks) + oi-intraday-monitor + volume-dryup-scanner</div>
+                    <h2 style="margin-bottom:4px; font-size:20px;">70%+ Proven Skill Action List (All {scan.get('scanned', 0)} F&amp;O Futures)</h2>
                     <div id="action-scan-summary" style="font-size:12px; color:#cbd5e1;">
                         As Of: <strong>{html.escape(str(scan.get('asof', '—')))}</strong> &bull;
                         NIFTY RSI14: <strong style="color:#fbbf24;">{_fmt(scan.get('nifty_rsi'), '', 1)}</strong> &bull;
-                        Showing <strong style="color:#34d399;">{len(items_70)}</strong> high-probability futures ({act_70} In Action Now, {arm_70} Armed Next Open).
+                        Showing <strong style="color:#34d399;">{len(items_70)}</strong> high-probability actions ({act_70} In Action Now, {arm_70} Armed Next Open, {conf_70} Skill-Confirmed).
                     </div>
                 </div>
                 <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-                    <input type="text" id="act-filter-sym" oninput="filterActionScanner()" placeholder="Symbol..." style="background:#0f172a; border:1px solid #374151; color:#fff; padding:6px 10px; border-radius:6px; font-size:12px; width:115px;">
+                    <input type="text" id="act-filter-sym" oninput="filterActionScanner()" placeholder="Symbol..." style="background:#0f172a; border:1px solid #374151; color:#fff; padding:6px 10px; border-radius:6px; font-size:12px; width:105px;">
                     <select id="act-filter-mode" onchange="filterActionScanner()" style="background:#0f172a; border:1px solid #374151; color:#fff; padding:6px 10px; border-radius:6px; font-size:12px;">
                         <option value="ALL" selected>All ({len(items_70)})</option>
-                        <option value="ACTIVE_TODAY">🔥 In Action Now ({act_70})</option>
-                        <option value="ARMED_NEXT">🟢 Armed Next Open ({arm_70})</option>
+                        <option value="ACTIVE_TODAY">🔥 In Action ({act_70})</option>
+                        <option value="ARMED_NEXT">🟢 Armed Open ({arm_70})</option>
                     </select>
                     <select id="act-filter-dir" onchange="filterActionScanner()" style="background:#0f172a; border:1px solid #374151; color:#fff; padding:6px 10px; border-radius:6px; font-size:12px;">
                         <option value="ALL">CE + PE</option>
                         <option value="CE">🟢 BUY CE</option>
                         <option value="PE">🔴 BUY PE</option>
                     </select>
+                    <select id="act-filter-bucket" onchange="filterActionScanner()" style="background:#0f172a; border:1px solid #374151; color:#fff; padding:6px 10px; border-radius:6px; font-size:12px;">
+                        <option value="ALL">All Buckets</option>
+                        <option value="BUCKET_A_SHAKEOUT_ACCUMULATION">A · Shakeout CE</option>
+                        <option value="BUCKET_B_DISTRIBUTION_TRAP">B · Dist Trap PE</option>
+                        <option value="BUCKET_C_COIL_BLEED">C · Coil Bleed PE</option>
+                        <option value="BUCKET_D_MOMENTUM_BREAKOUT">D · ORB / Trend</option>
+                        <option value="BUCKET_E_MEAN_REVERSION">E · Mean Rev</option>
+                    </select>
+                    <select id="act-filter-conf" onchange="filterActionScanner()" style="background:#0f172a; border:1px solid #374151; color:#fff; padding:6px 10px; border-radius:6px; font-size:12px;">
+                        <option value="ALL">All Confluence</option>
+                        <option value="CONF">✅ Skill Confirmed ({conf_70})</option>
+                    </select>
                     <select id="act-filter-gate" onchange="filterActionScanner()" style="background:#0f172a; border:1px solid #10b981; color:#34d399; padding:6px 10px; border-radius:6px; font-size:12px; font-weight:700;">
                         <option value="P70" selected>🏆 70%+ Proven Only</option>
                         <option value="P60">✅ Include 60%+ Proven</option>
                     </select>
-                    <button type="button" onclick="toggleAlgoHelp()" class="btn-reset-filters" style="background:#1e293b; border:1px solid #475569;">📖 Help</button>
+                    <button type="button" onclick="toggleAlgoHelp()" class="btn-reset-filters" style="background:#1e293b; border:1px solid #475569;">📖 Skills Guide</button>
                 </div>
             </div>
         </div>
 
-        <!-- Clean Concise Help Drawer (Collapsed by default) -->
+        <!-- Multi-Skill Help Drawer (Collapsed by default) -->
         <div id="algo-help-drawer" class="card" style="display:none; margin-bottom:16px; border-left:4px solid #3b82f6; background:#0f172a;">
             <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-                <h3 style="font-size:14px; color:#60a5fa; margin:0;">📖 Quick Action &amp; Execution Guide</h3>
+                <h3 style="font-size:14px; color:#60a5fa; margin:0;">📖 Multi-Skill Action &amp; Condition Rules ({arch_cnt} Archetypes)</h3>
                 <button type="button" onclick="toggleAlgoHelp()" class="btn-reset-filters" style="padding:3px 8px;">✕ Close</button>
             </div>
-            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap:12px; font-size:12px; color:#cbd5e1; line-height:1.55;">
+            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:12px; font-size:12px; color:#cbd5e1; line-height:1.55;">
                 <div>
-                    <strong style="color:#fff;">1. How Futures Enter This List:</strong><br>
-                    Background loop tests every F&amp;O future against all <strong>31 pre-registered archetypes</strong> from <code>fno-algo-decoder</code> and shows it ONLY if its condition is met AND that future won <strong>&ge;70%</strong> (<code>n&ge;4, PF&ge;1.5</code>) over the last 60 days or 3-Year Kite test.
+                    <strong style="color:#34d399;">1. fno-algo-decoder ({arch_cnt} Archetypes / Buckets A–E):</strong><br>
+                    Tests every F&amp;O stock continuously against all <strong>{arch_cnt} archetypes</strong> (`S1–S19`, `L1–L9`, `M1–M4`, `MR1–MR6`) validated on 740d IS vs Blind OOS + `0.15%` stress cost (`{track_cnt}` 3Y tracks). Shows live feature values (`Match:`) that fulfilled the rule.
                 </div>
                 <div>
-                    <strong style="color:#fff;">2. Exact Option Execution Rule:</strong><br>
-                    Enter at the listed window (<code>09:15 / 09:30 / 10:00</code>) using <strong>0.60–0.70 Delta ITM</strong> strikes (ATM ok if 3Y PF &ge; 2.0). Book <strong>50% at +1.0% spot move</strong> (<code>50%@+1%</code> price shown) and move SL to breakeven.
+                    <strong style="color:#60a5fa;">2. oi-intraday-monitor &amp; volume-dryup-scanner:</strong><br>
+                    Pairs each signal with live <strong>OI Buildup/Covering</strong> (`OI &gt; +1.5%` confirms CE/PE direction; counter-OI warns half size) and <strong>10D Volume Dry-up (&lt;50%)</strong> / <strong>High-Vol Surge (&ge;110%)</strong> to tag `✅ SKILL CONFIRMED` setups.
                 </div>
                 <div>
-                    <strong style="color:#fff;">3. Badge Key:</strong><br>
-                    <strong>🔥 IN ACTION</strong> = Triggered today (shows live P&amp;L). <strong>🟢 ARMED OPEN</strong> = Daily pre-market filter ready for next open. <strong>★ 3Y</strong> = Cleared 740-day blind OOS + 0.15% cost stress.
+                    <strong style="color:#fbbf24;">3. Exact Execution Protocol:</strong><br>
+                    Act at listed window (`09:15 / 09:30 / 09:45 / 10:00`) using indicated strike (`ATM or 0.60Δ ITM` when PF &ge; 2.0, else `0.65–0.70Δ ITM`). Book <strong>50% at `50%@+1%`</strong> and trail SL to cost.
                 </div>
             </div>
         </div>
 
-        <!-- Single Clean Action Table -->
+        <!-- Single Clean Multi-Skill Action Table -->
         <div class="card" style="padding:14px;">
             <div class="table-wrap" style="max-height: 680px;">
                 <table>
                     <thead>
                         <tr>
-                            <th>Future &amp; ATR</th>
-                            <th>Action Signal</th>
-                            <th>Option</th>
+                            <th>Future &amp; Bucket</th>
+                            <th>Signal &amp; Confluence</th>
+                            <th>Recommended Skill Action</th>
                             <th>Entry &amp; Live ₹</th>
                             <th>SL &amp; Targets (Part+BE)</th>
-                            <th>Fulfilled Condition (fno-algo-decoder)</th>
+                            <th>Fulfilled Condition &amp; Live Match</th>
                             <th>Proven Win Rate</th>
                         </tr>
                     </thead>
@@ -683,26 +876,31 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
             const q = (document.getElementById('act-filter-sym')?.value || '').trim().toUpperCase();
             const mode = document.getElementById('act-filter-mode')?.value || 'ALL';
             const dir = document.getElementById('act-filter-dir')?.value || 'ALL';
+            const bkt = document.getElementById('act-filter-bucket')?.value || 'ALL';
+            const conf = document.getElementById('act-filter-conf')?.value || 'ALL';
             const gate = document.getElementById('act-filter-gate')?.value || 'P70';
             const rows = document.querySelectorAll('#action-scan-tbody tr.action-scan-row');
-            let shown = 0, actCnt = 0, armCnt = 0;
+            let shown = 0, actCnt = 0, armCnt = 0, confCnt = 0;
             rows.forEach(tr => {{
                 const okSym = !q || (tr.dataset.sym || '').includes(q);
                 const okMode = mode === 'ALL' || tr.dataset.mode === mode;
                 const okDir = dir === 'ALL' || tr.dataset.dir === dir;
+                const okBkt = bkt === 'ALL' || tr.dataset.bucket === bkt;
+                const okConf = conf === 'ALL' || tr.dataset.conf === '1';
                 const okGate = gate === 'P60' || tr.dataset.p70 === '1';
-                const show = okSym && okMode && okDir && okGate;
+                const show = okSym && okMode && okDir && okBkt && okConf && okGate;
                 tr.style.display = show ? '' : 'none';
                 if (show) {{
                     shown++;
                     if (tr.dataset.mode === 'ACTIVE_TODAY') actCnt++;
                     else armCnt++;
+                    if (tr.dataset.conf === '1') confCnt++;
                 }}
             }});
             const sumEl = document.getElementById('action-scan-summary');
             if (sumEl) {{
                 const baseTxt = sumEl.innerHTML.split('&bull; Showing')[0].split('Showing ')[0];
-                sumEl.innerHTML = baseTxt + ' &bull; Showing <strong style="color:#34d399;">' + shown + '</strong> futures (' + actCnt + ' In Action Now, ' + armCnt + ' Armed Next Open).';
+                sumEl.innerHTML = baseTxt + ' &bull; Showing <strong style="color:#34d399;">' + shown + '</strong> actions (' + actCnt + ' In Action Now, ' + armCnt + ' Armed Next Open, ' + confCnt + ' Skill-Confirmed).';
             }}
         }}
     </script>
@@ -714,10 +912,17 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
         "items": [
             {
                 "symbol": x["symbol"],
+                "bucket_short": x["bucket_short"],
+                "bucket_color": x["bucket_color"],
                 "direction": x["direction"],
                 "archetype": x["archetype"],
                 "action_mode": x["action_mode"],
                 "window": x["window"],
+                "action_call": x["action_call"],
+                "cond_vals": x["cond_vals"],
+                "oi_tag": x["oi_tag"],
+                "vol_tag": x["vol_tag"],
+                "conf_badge": x["conf_badge"],
                 "sl_tp": x["sl_tp"],
                 "rule": x["rule"],
                 "today_pnl": f"{x['today_pnl']:+.2f}%" if x["today_pnl"] is not None else "—",

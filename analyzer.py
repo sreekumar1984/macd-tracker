@@ -6150,15 +6150,19 @@ def generate_dashboard(symbols):
                     ? `<span class="badge" style="background:rgba(239,68,68,0.25); color:#fca5a5; border:1px solid #f87171;">🔥 IN ACTION</span>`
                     : `<span class="badge" style="background:rgba(16,185,129,0.25); color:#34d399; border:1px solid #10b981;">🟢 ARMED NEXT</span>`;
                 const proofTxt = x.is_3y
-                    ? `<span class="badge" style="background:rgba(245,158,11,0.25); color:#fbbf24; border:1px solid #f59e0b;">★ 3Y (${{x.dos_pwr}}% | OOS ${{x.dos_oos_pf}})</span><br>`
+                    ? `<span class="badge" style="background:rgba(245,158,11,0.25); color:#fbbf24; border:1px solid #f59e0b;">★ 3Y ${{x.dos_pwr}}% (OOS ${{x.dos_oos_pf}})</span><br>`
                     : '';
+                const bktHtml = x.bucket_short ? `<span class="badge" style="background:rgba(59,130,246,0.18); color:${{x.bucket_color || '#93c5fd'}}; border:1px solid ${{x.bucket_color || '#3b82f6'}}; font-size:10px;">${{x.bucket_short}}</span> ` : '';
+                const actCall = x.action_call ? `<strong style="color:#34d399;">${{x.action_call}}</strong><br>` : '';
+                const condVals = x.cond_vals ? `<span style="color:#fcd34d; font-size:10px;">[${{x.cond_vals}}]</span><br>` : '';
+                const oiVol = (x.oi_tag || x.vol_tag) ? `<span style="color:#93c5fd; font-size:10px;">${{x.oi_tag || ''}} &bull; ${{x.vol_tag || ''}}</span>` : '';
                 return `
                 <tr>
                     <td>${{actBadge}}<br><span style="font-size:10px; color:#9ca3af;">${{x.window}}</span></td>
-                    <td style="font-weight:800; color:#fff; font-size:13px;">${{x.symbol}}</td>
-                    <td><span class="badge" style="background:${{dirBg}}; color:${{dirCol}}; border:1px solid ${{dirCol}};">BUY ${{x.direction}}</span></td>
+                    <td style="font-weight:800; color:#fff; font-size:13px;">${{x.symbol}}<br>${{bktHtml}}</td>
+                    <td><span class="badge" style="background:${{dirBg}}; color:${{dirCol}}; border:1px solid ${{dirCol}};">BUY ${{x.direction}}</span><br><span style="font-size:10px; color:#cbd5e1;">${{x.conf_badge || ''}}</span></td>
                     <td>₹${{x.close !== null ? x.close.toFixed(2) : '—'}} <span style="font-size:10px; color:#9ca3af;">(ATR ${{x.atr_pct !== null ? x.atr_pct + '%' : '—'}})</span><br><span style="font-size:10px; color:#93c5fd;">${{x.today_pnl || ''}}</span></td>
-                    <td style="font-size:11px; white-space:normal;"><strong>${{x.archetype}}</strong><br><code>${{x.rule}}</code><br><span style="color:#93c5fd;">${{x.sl_tp}}</span></td>
+                    <td style="font-size:11px; white-space:normal;">${{actCall}}<strong>${{x.archetype}}</strong><br><code>${{x.rule}}</code><br>${{condVals}}${{oiVol}}<br><span style="color:#93c5fd;">${{x.sl_tp}}</span></td>
                     <td style="font-size:12px;">${{proofTxt}}60d: <strong style="color:#34d399;">${{x.st60_wr}}% &rarr; ${{x.st60_pwr}}% Part+BE</strong><br><span style="font-size:10px; color:#9ca3af;">n=${{x.st60_n}} | PF=${{x.st60_pf}}</span></td>
                 </tr>`;
             }}).join('');
@@ -6168,10 +6172,10 @@ def generate_dashboard(symbols):
                         <thead>
                             <tr>
                                 <th>Status &amp; Window</th>
-                                <th>Future</th>
-                                <th>Side</th>
+                                <th>Future &amp; Bucket</th>
+                                <th>Skill Action</th>
                                 <th>Price &amp; Live Move</th>
-                                <th>70%+ Winning Combination &amp; SL/TP</th>
+                                <th>Skill Conditions, OI/Vol &amp; SL/TP</th>
                                 <th>Proven Success Rate</th>
                             </tr>
                         </thead>
