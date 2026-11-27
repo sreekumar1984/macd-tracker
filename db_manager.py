@@ -105,6 +105,43 @@ def init_db():
     """)
 
     
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS edge_outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ticket_key TEXT NOT NULL UNIQUE,
+            entry_ts TEXT NOT NULL,
+            trade_date TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            setup_code TEXT NOT NULL,
+            conviction TEXT,
+            entry_price REAL,
+            sl_pct REAL,
+            exit_price REAL,
+            net_ret REAL,
+            status TEXT,
+            status_time TEXT,
+            mfe REAL,
+            mae REAL,
+            atr_pct REAL,
+            breadth_pct REAL,
+            vol_pace REAL,
+            oi_pct REAL,
+            pcr REAL,
+            gap_pct REAL,
+            sig_hhmm TEXT,
+            ret_3d REAL,
+            near_h20 REAL,
+            bar_pos REAL,
+            h15 REAL,
+            h45_slope REAL,
+            radar_tier TEXT,
+            regime TEXT,
+            ml_score REAL,
+            ml_reasons TEXT,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
     # Run automatic database migrations
     cursor.execute("PRAGMA table_info(macd_records)")
     columns = [col[1] for col in cursor.fetchall()]
@@ -192,6 +229,7 @@ def init_db():
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_records_time ON macd_records (timestamp)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_alerts_sym_time ON alerts_triggered (symbol, timestamp)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_retro_sym_time ON alert_retrospectives (symbol, alert_timestamp)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_edge_outcomes_date ON edge_outcomes (trade_date, setup_code)")
     
     conn.commit()
     conn.close()
@@ -271,6 +309,43 @@ def insert_retrospectives(retros):
     """, retros)
     conn.commit()
     conn.close()
+
+def upsert_edge_outcomes(records, conn=None):
+    """Idempotently persist Edge/Sniper ticket features, ML scores, and realized outcomes."""
+    if not records:
+        return
+    owns_conn = conn is None
+    if owns_conn:
+        conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.executemany("""
+        INSERT INTO edge_outcomes (
+            ticket_key, entry_ts, trade_date, symbol, setup_code, conviction,
+            entry_price, sl_pct, exit_price, net_ret, status, status_time,
+            mfe, mae, atr_pct, breadth_pct, vol_pace, oi_pct, pcr, gap_pct,
+            sig_hhmm, ret_3d, near_h20, bar_pos, h15, h45_slope, radar_tier,
+            regime, ml_score, ml_reasons, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(ticket_key) DO UPDATE SET
+            conviction = excluded.conviction,
+            sl_pct = excluded.sl_pct,
+            exit_price = excluded.exit_price,
+            net_ret = excluded.net_ret,
+            status = excluded.status,
+            status_time = excluded.status_time,
+            mfe = excluded.mfe,
+            mae = excluded.mae,
+            oi_pct = COALESCE(excluded.oi_pct, edge_outcomes.oi_pct),
+            pcr = COALESCE(excluded.pcr, edge_outcomes.pcr),
+            regime = excluded.regime,
+            ml_score = excluded.ml_score,
+            ml_reasons = excluded.ml_reasons,
+            updated_at = excluded.updated_at
+    """, records)
+    conn.commit()
+    if owns_conn:
+        conn.close()
 
 if __name__ == "__main__":
     init_db()

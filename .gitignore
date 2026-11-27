@@ -19,3 +19,10 @@ __pycache__/
 # Cache and JSON data
 vol_ratios.json
 
+# Local SSL certs & large research market CSV dumps
+cert.pem
+key.pem
+research/data/
+research/__pycache__/
+
+

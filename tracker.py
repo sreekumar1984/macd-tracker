@@ -764,16 +764,23 @@ def _run_morning_sniper_cycle(watchlist):
                     conn.close()
                 LAST_CANDLE_REFRESH_SLOT = slot_id
                 today_hits = [
-                    r for r in (payload.get("sniper_tickets", []) + payload.get("orb15_tickets", []))
+                    r for r in (
+                        payload.get("sniper_tickets", [])
+                        + payload.get("orb15_tickets", [])
+                        + payload.get("bear_sniper_tickets", [])
+                        + payload.get("bear_orb15_tickets", [])
+                    )
                     if r[0].startswith(today_str)
                 ]
                 for r in today_hits:
                     k = f"{r[0]}|{r[1]}|{r[2]}"
                     if k not in SENT_SNIPER_KEYS:
                         SENT_SNIPER_KEYS.add(k)
-                        msg = f"{r[1]} BUY @ ₹{r[4]} (SL ₹{round(r[4]*(1-r[6]/100), 2)} | {r[5]})"
+                        is_pe = (r[3] == "BUY PE")
+                        sl_px = round(r[4] * (1 + r[6] / 100), 2) if is_pe else round(r[4] * (1 - r[6] / 100), 2)
+                        msg = f"{r[1]} {r[3]} @ ₹{r[4]} (SL ₹{sl_px} | {r[5]})"
                         print(f"🚀 NEW {r[2]} ALERT: {msg}")
-                        _notify_macos(f"🔭 {r[2]} BUY", msg)
+                        _notify_macos(f"🔭 {r[2]} {r[3]}", msg)
                 DATA_UPDATED_EVENT.set()
             except Exception as e:
                 print(f"  ⚠️ Error in morning sniper cycle: {e}")

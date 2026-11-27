@@ -1444,22 +1444,38 @@ def generate_dashboard(symbols):
     except Exception as e:
         print(f"Error loading retrospectives: {e}")
              
-    # Compute HighBeta_ORB15 + Pre-Market Coiled Radar + 09:30 Sniper in one pass
+    # Compute HighBeta_ORB15 + Bear_ORB15 + Bull/Bear Coiled Radars + 09:30 Snipers + Walk-Forward ML + Gold Summary
     edge_alerts_data = []
-    sniper_payload = {"radar_asof": "", "radar": [], "sniper": []}
+    sniper_payload = {"radar_asof": "", "radar": [], "sniper": [], "bear_radar": [], "bear_sniper": []}
+    edge_meta_payload = {"regime_info": {}, "model_meta": {}, "bear_model_meta": {}}
+    gold_payload = {}
     try:
         import edge_engine
         payload = edge_engine.compute_dashboard_edge_payload(symbols, conn)
-        edge_alerts_data = payload.get("orb15_tickets", [])
+        edge_alerts_data = sorted(
+            payload.get("orb15_tickets", []) + payload.get("bear_orb15_tickets", []),
+            key=lambda r: r[0],
+            reverse=True,
+        )
         sniper_payload = {
             "radar_asof": payload.get("radar_asof", ""),
             "radar": payload.get("radar_rows", []),
             "sniper": payload.get("sniper_tickets", []),
+            "bear_radar": payload.get("bear_radar_rows", []),
+            "bear_sniper": payload.get("bear_sniper_tickets", []),
         }
+        edge_meta_payload = {
+            "regime_info": payload.get("regime_info", {}),
+            "model_meta": payload.get("model_meta", {}),
+            "bear_model_meta": payload.get("bear_model_meta", {}),
+        }
+        gold_payload = payload.get("gold_payload", {})
     except Exception as e_edge:
         print(f"Error loading edge scanner alerts: {e_edge}")
     edge_alerts_json_str = json.dumps(edge_alerts_data, separators=(',', ':'))
     sniper_payload_json_str = json.dumps(sniper_payload, separators=(',', ':'))
+    edge_meta_json_str = json.dumps(edge_meta_payload, separators=(',', ':'))
+    gold_payload_json_str = json.dumps(gold_payload, separators=(',', ':'))
 
     conn.close()
     
@@ -1579,6 +1595,14 @@ def generate_dashboard(symbols):
         </div>
         """
         
+    decoder_html = '<div class="card"><h2>🧬 Algo Decoder</h2><p style="color:#9ca3af;">Loading...</p></div>'
+    algo70_json_str = '{"asof":"","scanned":0,"items":[]}'
+    try:
+        import decoder_panel
+        decoder_html, algo70_json_str = decoder_panel.render_decoder_and_payload(symbols=symbols, conn=conn)
+    except Exception as _dec_err:
+        decoder_html = f'<div class="card"><h2>🧬 Algo Decoder Error</h2><pre style="color:#fca5a5;">{_dec_err}</pre></div>'
+
     ai_status_badge = '<span style="background: rgba(16, 185, 129, 0.2); color: #10b981; padding: 4px 10px; border-radius: 20px; font-weight: bold; font-size: 12px;">ACTIVE</span>' if config.get("enable_adaptive_ai_filters", False) else '<span style="background: rgba(156, 163, 175, 0.2); color: #9ca3af; padding: 4px 10px; border-radius: 20px; font-weight: bold; font-size: 12px;">DISABLED (MONITORING ONLY)</span>'
     is_ai_active = config.get("enable_adaptive_ai_filters", False)
     is_ai_active_js = "true" if is_ai_active else "false"
@@ -2334,6 +2358,7 @@ def generate_dashboard(symbols):
         
         .tabs-header {{
             display: flex;
+            flex-wrap: wrap;
             gap: 8px;
             margin-bottom: 20px;
             border-bottom: 1px solid var(--border);
@@ -2589,20 +2614,150 @@ def generate_dashboard(symbols):
     </header>
     
     <div class="tabs-header">
-        <button id="btn-tab-dashboard" class="tab-btn active" onclick="switchTab('dashboard')">📊 Live Dashboard</button>
+        <button id="btn-tab-gold" class="tab-btn active" onclick="switchTab('gold')">🏆 Today's Gold</button>
+        <button id="btn-tab-dashboard" class="tab-btn" onclick="switchTab('dashboard')">📊 Live Dashboard</button>
         <button id="btn-tab-dryup" class="tab-btn" onclick="switchTab('dryup')">💧 Volume Dry-up</button>
         <button id="btn-tab-buildup" class="tab-btn" onclick="switchTab('buildup')">🚀 Volume Radar</button>
         <button id="btn-tab-focus" class="tab-btn" onclick="switchTab('focus')">⭐ Focus Panel</button>
         <button id="btn-tab-sniper" class="tab-btn" onclick="switchTab('sniper')">🔭 Morning Sniper</button>
         <button id="btn-tab-edge" class="tab-btn" onclick="switchTab('edge')">🎯 Edge Scanner</button>
+        <button id="btn-tab-decoder" class="tab-btn" onclick="switchTab('decoder')">⚡ Action Scanner</button>
         <button id="btn-tab-retro" class="tab-btn" onclick="switchTab('retro')">🔍 EOD Retrospection</button>
         <button id="btn-tab-ai" class="tab-btn" onclick="switchTab('ai')">🤖 AI Optimizer</button>
         <button id="btn-tab-logs" class="tab-btn" onclick="switchTab('logs')">📝 System Logs</button>
         <button id="btn-tab-config" class="tab-btn" onclick="switchTab('config')">⚙️ Configuration</button>
     </div>
+
+    <!-- Tab 0: Today's Gold (Single Executive Attention Summary) -->
+    <div id="tab-gold" class="tab-content active-content">
+        <div class="container">
+            <!-- Verdict & Regime Hero Card -->
+            <div id="gold-verdict-card" class="card" style="margin-bottom: 20px; border-left: 5px solid #f59e0b; background: linear-gradient(135deg, rgba(245,158,11,0.10), rgba(15,23,42,0.85));">
+                <div style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 14px;">
+                    <div>
+                        <div style="font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; color: #fbbf24; font-weight: 700; margin-bottom: 4px;">🏆 Today's Gold — Filtered Action Summary (Calls &amp; Puts)</div>
+                        <h2 id="gold-headline" style="margin-bottom: 6px; font-size: 20px;">Loading Today's Gold...</h2>
+                        <div id="gold-detail" style="font-size: 13px; color: #cbd5e1;">Filtering all 222 F&amp;O stocks, radar tiers, breadth, and OI/PCR...</div>
+                    </div>
+                    <div style="display: flex; flex-direction: column; align-items: flex-end; gap: 10px;">
+                        <div id="gold-regime-pills" style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px;"></div>
+                        <div style="display: flex; gap: 6px; align-items: center;">
+                            <button type="button" class="gold-side-btn" data-side="ALL" onclick="setGoldSideFilter('ALL')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid #3b82f6; background: #3b82f6; color: #fff; font-size: 11px; font-weight: 700; cursor: pointer;">⚡ Both (CE + PE)</button>
+                            <button type="button" class="gold-side-btn" data-side="CE" onclick="setGoldSideFilter('CE')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #34d399; font-size: 11px; font-weight: 700; cursor: pointer;">🟢 Calls (CE)</button>
+                            <button type="button" class="gold-side-btn" data-side="PE" onclick="setGoldSideFilter('PE')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #f87171; font-size: 11px; font-weight: 700; cursor: pointer;">🔴 Puts (PE)</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Section 1: Confirmed Actionable Gold Trades Today -->
+            <div class="card" style="margin-bottom: 20px; border-left: 4px solid #10b981;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                    <div>
+                        <h2 style="margin-bottom: 2px; font-size: 17px;">⚡ Act Now — Confirmed Gold Trades Today (CE &amp; PE)</h2>
+                        <div style="font-size: 12px; color: var(--text-muted);">Strict HighBeta/Bear ORB15 &amp; 09:30 Sniper triggers that passed breadth, anti-chase, and PCR filters.</div>
+                    </div>
+                    <button onclick="switchTab('edge')" class="btn-reset-filters" style="padding: 6px 12px; font-size: 12px;">🎯 Full Edge History &rarr;</button>
+                </div>
+                <div id="gold-confirmed-container"></div>
+            </div>
+
+            <!-- Section 1B: 70%+ Proven Institutional Algo Popups (220 F&O Scanner) -->
+            <div id="gold-algo70-card" class="card" style="margin-bottom: 20px; border-left: 4px solid #a855f7;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                    <div>
+                        <h2 style="margin-bottom: 2px; font-size: 17px;">🧬 70%+ Proven Institutional Futures &mdash; Live &amp; Next-Open Popup List</h2>
+                        <div id="gold-algo70-sub" style="font-size: 12px; color: var(--text-muted);">Auto-scans all ~200 F&amp;O futures every poll; pops up here with chime + toast whenever a 70%+ proven combination is IN ACTION or ARMED.</div>
+                    </div>
+                    <button onclick="switchTab('decoder')" class="btn-reset-filters" style="padding: 6px 12px; font-size: 12px;">⚡ Open Action Scanner &rarr;</button>
+                </div>
+                <div id="gold-algo70-wrap"></div>
+            </div>
+
+            <!-- Section 2A: Call (CE) On Deck -->
+            <div id="gold-ce-card" class="card" style="margin-bottom: 20px; border-left: 4px solid #10b981;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                    <div>
+                        <h2 id="gold-ondeck-title" style="margin-bottom: 2px; font-size: 17px;">🟢 Call Setups (CE) — On Deck</h2>
+                        <div id="gold-ondeck-sub" style="font-size: 12px; color: var(--text-muted);">Auto-filtered: excludes already-flown names, extended (&gt;4.5% 3d), low PCR (&lt;0.55), and split artifacts.</div>
+                    </div>
+                    <button onclick="switchTab('sniper')" class="btn-reset-filters" style="padding: 6px 12px; font-size: 12px;">🔭 Full Radar &rarr;</button>
+                </div>
+                <div class="table-wrap" style="max-height: 320px;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Gold Score</th>
+                                <th>Symbol &amp; Setup</th>
+                                <th>Live ₹ (Day %)</th>
+                                <th>Trigger / VWAP Level</th>
+                                <th>ATR SL</th>
+                                <th>Vol Pace</th>
+                                <th>OI% / PCR / RSI</th>
+                                <th>Why &amp; Next Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="gold-ondeck-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Section 2B: Put (PE) On Deck -->
+            <div id="gold-pe-card" class="card" style="margin-bottom: 20px; border-left: 4px solid #ef4444;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                    <div>
+                        <h2 id="gold-put-title" style="margin-bottom: 2px; font-size: 17px;">🔴 Put Setups (PE) — On Deck</h2>
+                        <div id="gold-put-sub" style="font-size: 12px; color: var(--text-muted);">Auto-filtered bearish breakdowns / VWAP bounce rejections (excludes oversold &lt;-4.5% 3d and high PCR &gt;1.35).</div>
+                    </div>
+                    <button onclick="switchTab('sniper')" class="btn-reset-filters" style="padding: 6px 12px; font-size: 12px;">🔭 Bear Radar &rarr;</button>
+                </div>
+                <div class="table-wrap" style="max-height: 320px;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Gold Score</th>
+                                <th>Symbol &amp; Setup</th>
+                                <th>Live ₹ (Day %)</th>
+                                <th>Trigger / VWAP Level</th>
+                                <th>ATR SL</th>
+                                <th>Vol Pace</th>
+                                <th>OI% / PCR / RSI</th>
+                                <th>Why &amp; Next Action</th>
+                            </tr>
+                        </thead>
+                        <tbody id="gold-put-ondeck-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+
+            <!-- Section 3: Traps & Names to Avoid Today -->
+            <div class="card" style="margin-bottom: 0; border-left: 4px solid #ef4444;">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
+                    <div>
+                        <h2 style="margin-bottom: 2px; font-size: 17px;">🚫 Traps &amp; Names to Avoid Today</h2>
+                        <div style="font-size: 12px; color: var(--text-muted);">Opening fades below trigger, low-PCR traps, overextended chasers, and institutional short buildups.</div>
+                    </div>
+                    <button onclick="switchTab('dashboard')" class="btn-reset-filters" style="padding: 6px 12px; font-size: 12px;">📊 All 222 Stocks &rarr;</button>
+                </div>
+                <div class="table-wrap" style="max-height: 260px;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Trap Type</th>
+                                <th>Symbol</th>
+                                <th>Live ₹ (Day %)</th>
+                                <th>Why Skip</th>
+                            </tr>
+                        </thead>
+                        <tbody id="gold-avoid-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+    </div>
     
     <!-- Tab 1: Live Dashboard -->
-    <div id="tab-dashboard" class="tab-content active-content">
+    <div id="tab-dashboard" class="tab-content">
         <div class="container">
             <!-- Alerts Log Card -->
             <div class="card">
@@ -3110,6 +3265,18 @@ def generate_dashboard(symbols):
     <!-- Tab: Edge Scanner (Single #1 Final Approach: HighBeta_ORB15) -->
     <div id="tab-edge" class="tab-content">
         <div class="container">
+            <!-- Live Market Regime & Walk-Forward ML Intelligence Strip -->
+            <div id="edge-intel-banner" class="card" style="margin-bottom: 16px; padding: 14px 18px; border-left: 4px solid #8b5cf6; background: linear-gradient(90deg, rgba(139,92,246,0.08), rgba(15,23,42,0.7));">
+                <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
+                    <div id="edge-regime-box" style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px;">
+                        <span style="color: var(--text-muted);">Loading Regime...</span>
+                    </div>
+                    <div id="edge-ml-calib-box" style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px;">
+                        <span style="color: var(--text-muted);">Loading Walk-Forward ML...</span>
+                    </div>
+                </div>
+            </div>
+
             <!-- Combined KPI Summary Row -->
             <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 16px; margin-bottom: 20px;">
                 <div class="card" style="margin-bottom: 0; padding: 14px 16px;">
@@ -3143,9 +3310,9 @@ def generate_dashboard(symbols):
             <div class="card" style="margin-bottom: 20px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
                     <div>
-                        <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Final Approach: HighBeta ORB15 (60d Validated)</h2>
+                        <h2 style="margin-bottom: 4px;">🎯 Edge Scanner — Final Approach: HighBeta ORB15 (60d Validated + Walk-Forward ML)</h2>
                         <div style="font-size: 12px; color: var(--text-muted);">
-                            60d Proven Engine (ALL 219 F&amp;O Stocks | 55.0% WR | PF 2.01): Daily ATR% &ge; 2.75% + Prior 3d Chg &le; +4.0% + 09:30–10:30 ORB15 Break (Close Pos &ge; 60%) + Above VWAP + 15m/45m Momentum + Vol Pace &ge; 135% + Market Breadth &ge; 58% (PCR &lt; 0.55 skipped). Hard SL -1.5% | Hold to 15:15 EOD.
+                            60d Proven Engine (ALL F&amp;O Stocks): Daily ATR% &ge; 2.75% + Prior 3d Chg &le; +4.0% + 09:30–10:30 ORB15 Break (Close Pos &ge; 60%) + Above VWAP + 15m/45m Momentum + Vol Pace &ge; 135% + Market Breadth &ge; 58% (PCR &lt; 0.55 skipped). Dynamic ATR SL (0.45&times;ATR, 1.0–2.2%) + Profit Trail (+2.5%&rarr;+0.5%, +4.0%&rarr;+1.5%).
                         </div>
                     </div>
                     <button onclick="resetEdgeFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
@@ -3164,6 +3331,14 @@ def generate_dashboard(symbols):
                         <input type="date" id="inp-edge-date-picker" onchange="onEdgeDatePickerChange()" style="width: 100%; padding: 7px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; color-scheme: dark; cursor: pointer;">
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-dir">🎯 Direction (CE / PE)</label>
+                        <select id="inp-edge-dir" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="ALL" selected>Both Calls &amp; Puts</option>
+                            <option value="BUY CE">🟢 Calls Only (HighBeta ORB15)</option>
+                            <option value="BUY PE">🔴 Puts Only (Bear ORB15)</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
                         <label for="inp-edge-side">⭐ Conviction Tier</label>
                         <select id="inp-edge-side" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="ALL" selected>All Conviction Tiers</option>
@@ -3176,8 +3351,18 @@ def generate_dashboard(symbols):
                         <select id="inp-edge-status" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="ALL" selected>All Statuses</option>
                             <option value="ACTIVE">🔵 HOLD / ACTIVE (Open)</option>
-                            <option value="SL_HIT">🛑 CUT SL (-1.5%)</option>
+                            <option value="TRAIL_SL">🛡️ TRAIL SL (Profit Locked)</option>
+                            <option value="SL_HIT">🛑 CUT SL (Initial Stop)</option>
                             <option value="EOD">⏱️ EOD EXIT (15:15)</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-edge-ml">🧠 ML Confidence</label>
+                        <select id="inp-edge-ml" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="ALL" selected>All ML Scores</option>
+                            <option value="60">🧠 High Edge (&ge; 60%)</option>
+                            <option value="50">✅ Positive (&ge; 50%)</option>
+                            <option value="LOW">⚠️ Low Edge (&lt; 50%)</option>
                         </select>
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
@@ -3188,6 +3373,7 @@ def generate_dashboard(symbols):
                         <label for="inp-edge-sort">↕️ Sort By</label>
                         <select id="inp-edge-sort" onchange="renderEdgeScanner()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="time_desc" selected>Time (Newest First)</option>
+                            <option value="ml_desc">ML Score (High &rarr; Low)</option>
                             <option value="time_asc">Time (Oldest First)</option>
                             <option value="ret_desc">Net P&amp;L (High &rarr; Low)</option>
                             <option value="vr_desc">Vol Pace (High &rarr; Low)</option>
@@ -3238,12 +3424,23 @@ def generate_dashboard(symbols):
 
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-bottom: 14px; align-items: end;">
                     <div class="form-group" style="margin-bottom: 0;">
+                        <label for="inp-sniper-dir">🎯 Direction (CE / PE)</label>
+                        <select id="inp-sniper-dir" onchange="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
+                            <option value="ALL" selected>Both Calls &amp; Puts</option>
+                            <option value="CE">🟢 Calls Only (Bull Radar + 09:30 CE)</option>
+                            <option value="PE">🔴 Puts Only (Bear Radar + 09:30 PE)</option>
+                        </select>
+                    </div>
+                    <div class="form-group" style="margin-bottom: 0;">
                         <label for="inp-radar-tier">🧬 Coiled Pattern Tier</label>
                         <select id="inp-radar-tier" onchange="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="ALL" selected>All Pre-Market Tiers</option>
-                            <option value="ABSORB">🔥 ABSORB (PRESTIGE DNA: &ge;180% Flat Vol)</option>
-                            <option value="COIL">💎 COIL (Tight 3d Range + NR4 / Dry-Up)</option>
-                            <option value="READY">⚡ READY (Near 20d High &amp; High ATR)</option>
+                            <option value="ABSORB">🔥 ABSORB (Call)</option>
+                            <option value="COIL">💎 COIL (Call)</option>
+                            <option value="READY">⚡ READY (Call)</option>
+                            <option value="DIST">🔻 DIST (Put)</option>
+                            <option value="COIL_BEAR">🧊 COIL BEAR (Put)</option>
+                            <option value="READY_BEAR">🎯 READY BEAR (Put)</option>
                         </select>
                     </div>
                     <div class="form-group" style="margin-bottom: 0;">
@@ -3311,9 +3508,9 @@ def generate_dashboard(symbols):
             <div class="card" style="border-left: 4px solid #3b82f6;">
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px;">
                     <div>
-                        <h2 style="margin-bottom: 4px;">🎯 Stage 2: 09:30 Opening Sniper Signals (60d Validated: 64.5% WR | PF 3.61)</h2>
+                        <h2 style="margin-bottom: 4px;">🎯 Stage 2: 09:30 Opening Sniper Signals (Calls &amp; Puts + Walk-Forward ML)</h2>
                         <div style="font-size: 12px; color: var(--text-muted);">
-                            Near 20d High (&ge;96.5%) + ATR% &ge; 2.75% + 09:15 Close &gt; Prev Day High + Top 25% Bar Close + 09:15 Vol Pace &ge; 200% + Breadth &ge; 55% + Gap [-1.0%, +1.5%] &bull; Hard SL -1.5% | EOD Exit
+                            CE: Near 20d High + 09:15 Close &gt; Prev High + Breadth &ge; 55% &bull; PE: Near 20d Low + 09:15 Close &lt; Prev Low + Breadth &le; 45% &bull; Dynamic ATR SL + Profit Trail
                         </div>
                     </div>
                     <button onclick="resetSniperFilters()" class="btn-reset-filters" style="padding: 8px 14px; font-size: 12px;">🔄 Reset Filters</button>
@@ -3330,7 +3527,8 @@ def generate_dashboard(symbols):
                         <label for="inp-sniper-conv">🧬 Pre-Market Tier</label>
                         <select id="inp-sniper-conv" onchange="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="ALL" selected>All Tiers</option>
-                            <option value="ABSORB + SNIPER">🔥 ABSORB + SNIPER</option>
+                            <option value="ABSORB + SNIPER">🔥 ABSORB + SNIPER (Call)</option>
+                            <option value="DIST + SNIPER">🔻 DIST + SNIPER (Put)</option>
                             <option value="COIL + SNIPER">💎 COIL + SNIPER</option>
                             <option value="READY SNIPER">⚡ READY SNIPER</option>
                         </select>
@@ -3340,6 +3538,7 @@ def generate_dashboard(symbols):
                         <select id="inp-sniper-status" onchange="renderSniperTab()" style="width: 100%; padding: 8px 12px; background: #0f172a; border: 1px solid var(--border); border-radius: 6px; color: white; cursor: pointer;">
                             <option value="ALL" selected>All Statuses</option>
                             <option value="ACTIVE">🔵 HOLD / ACTIVE</option>
+                            <option value="TRAIL_SL">🛡️ TRAIL SL</option>
                             <option value="SL_HIT">🛑 CUT SL</option>
                             <option value="EOD">⏱️ EOD EXIT</option>
                         </select>
@@ -3358,7 +3557,7 @@ def generate_dashboard(symbols):
                                 <th>Action &amp; Tier</th>
                                 <th>Symbol</th>
                                 <th>Entry ₹</th>
-                                <th>Hard SL ₹</th>
+                                <th>ATR SL ₹</th>
                                 <th>Live / Exit ₹</th>
                                 <th>Status &amp; Time</th>
                                 <th>Net P&amp;L %</th>
@@ -3367,6 +3566,7 @@ def generate_dashboard(symbols):
                                 <th>Breadth %</th>
                                 <th>09:15 Vol Pace</th>
                                 <th>OI% / PCR</th>
+                                <th>ML Score &amp; Intel</th>
                             </tr>
                         </thead>
                         <tbody id="sniper-trades-tbody"></tbody>
@@ -3394,6 +3594,11 @@ def generate_dashboard(symbols):
         <div class="container" style="max-width: 1100px; margin: 0 auto;">
             {ai_html}
         </div>
+    </div>
+
+    <!-- Tab: Institutional Algo Decoder & Help -->
+    <div id="tab-decoder" class="tab-content">
+        {decoder_html}
     </div>
     
     <!-- Tab 2: Configurations Panel -->
@@ -3529,7 +3734,17 @@ def generate_dashboard(symbols):
             document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(content => content.classList.remove('active-content'));
             
-            if (tabName === 'dashboard') {{
+            if (tabName === 'gold') {{
+                document.getElementById('btn-tab-gold').classList.add('active');
+                document.getElementById('tab-gold').classList.add('active-content');
+                localStorage.setItem('activeTab', 'gold');
+                if (typeof renderGoldTab === 'function') {{
+                    renderGoldTab();
+                }}
+                if (typeof filterActionScanner === 'function') {{
+                    filterActionScanner();
+                }}
+            }} else if (tabName === 'dashboard') {{
                 document.getElementById('btn-tab-dashboard').classList.add('active');
                 document.getElementById('tab-dashboard').classList.add('active-content');
                 localStorage.setItem('activeTab', 'dashboard');
@@ -3570,6 +3785,13 @@ def generate_dashboard(symbols):
                 document.getElementById('btn-tab-ai').classList.add('active');
                 document.getElementById('tab-ai').classList.add('active-content');
                 localStorage.setItem('activeTab', 'ai');
+            }} else if (tabName === 'decoder') {{
+                document.getElementById('btn-tab-decoder').classList.add('active');
+                document.getElementById('tab-decoder').classList.add('active-content');
+                localStorage.setItem('activeTab', 'decoder');
+                if (typeof filterActionScanner === 'function') {{
+                    filterActionScanner();
+                }}
             }} else if (tabName === 'logs') {{
                 document.getElementById('btn-tab-logs').classList.add('active');
                 document.getElementById('tab-logs').classList.add('active-content');
@@ -3625,11 +3847,15 @@ def generate_dashboard(symbols):
                     '#buildup-count-badge',
                     '#tab-retro',
                     '#tab-ai',
+                    '#decoder-tab-root',
                     '#db-size-info',
                     '#last-updated-meta',
                     '#raw-alerts-json',
                     '#edge-alerts-json',
                     '#sniper-data-json',
+                    '#edge-meta-json',
+                    '#gold-data-json',
+                    '#algo70-data-json',
                     '#system-logs-content'
                 ];
                 
@@ -3672,6 +3898,12 @@ def generate_dashboard(symbols):
                 if (typeof renderSniperTab === 'function') {{
                     renderSniperTab();
                 }}
+                if (typeof renderGoldTab === 'function') {{
+                    renderGoldTab();
+                }}
+                if (typeof filterActionScanner === 'function') {{
+                    filterActionScanner();
+                }}
                 
                 if (activeId) {{
                     const newActiveEl = document.getElementById(activeId);
@@ -3693,8 +3925,8 @@ def generate_dashboard(symbols):
         }}
 
         setInterval(() => {{
-            const currentTab = localStorage.getItem('activeTab') || 'dashboard';
-            if (currentTab === 'dashboard' || currentTab === 'dryup' || currentTab === 'buildup' || currentTab === 'edge' || currentTab === 'sniper') {{
+            const currentTab = localStorage.getItem('activeTab') || 'gold';
+            if (currentTab === 'gold' || currentTab === 'dashboard' || currentTab === 'dryup' || currentTab === 'buildup' || currentTab === 'edge' || currentTab === 'sniper') {{
                 updateDashboardSeamlessly();
             }}
         }}, 30000);
@@ -5134,8 +5366,8 @@ def generate_dashboard(symbols):
         const EDGE_APPROACHES = [
             {{
                 code: 'HIGHBETA_ORB15',
-                title: '🏆 FINAL APPROACH: BUY — HighBeta ORB15 + Broad-Market Breadth + OI/PCR',
-                rule: 'ATR% &ge; 2.75% + Prior 3d Chg &le; +4.0% + Gap [-1.2%, +2.0%] + 15m Close &gt; 09:15 High &amp; VWAP (09:30–10:30, Pos &ge; 60%) + 15m Hist% &gt; 0.03 + 45m Rising + Cum Vol Pace &ge; 135% + Breadth &ge; 58% (Skip PCR &lt; 0.55) &bull; Hard SL -1.5% | Hold to 15:15 EOD',
+                title: '🏆 CALL & PUT ORB15 DESK — HighBeta ORB15 (CE) + Bear ORB15 (PE)',
+                rule: 'CE: Breadth &ge; 58% + 3d &le; +4% + Close &gt; ORB Hi &amp; VWAP (PCR &ge; 0.55) &bull; PE: Breadth &le; 45% + 3d &ge; -4% + Close &lt; ORB Lo &amp; VWAP (PCR &le; 1.35) &bull; ATR SL + Trail',
                 accent: '#10b981'
             }}
         ];
@@ -5262,8 +5494,12 @@ def generate_dashboard(symbols):
         }}
 
         function resetEdgeFilters() {{
+            const dirSel = document.getElementById('inp-edge-dir');
+            if (dirSel) dirSel.value = 'ALL';
             document.getElementById('inp-edge-side').value = 'ALL';
             document.getElementById('inp-edge-status').value = 'ALL';
+            const mlSel = document.getElementById('inp-edge-ml');
+            if (mlSel) mlSel.value = 'ALL';
             document.getElementById('inp-edge-symbol').value = '';
             document.getElementById('inp-edge-sort').value = 'time_desc';
             document.getElementById('inp-edge-dedup').checked = true;
@@ -5272,11 +5508,74 @@ def generate_dashboard(symbols):
             renderEdgeScanner();
         }}
 
+        function parseEdgeMeta() {{
+            const el = document.getElementById('edge-meta-json');
+            if (!el || !el.textContent.trim()) return {{ regime_info: {{}}, model_meta: {{}} }};
+            try {{
+                return JSON.parse(el.textContent.trim());
+            }} catch (e) {{
+                console.error('Error parsing edge meta JSON:', e);
+                return {{ regime_info: {{}}, model_meta: {{}} }};
+            }}
+        }}
+
+        function renderEdgeMeta() {{
+            const meta = parseEdgeMeta();
+            const regBox = document.getElementById('edge-regime-box');
+            const mlBox = document.getElementById('edge-ml-calib-box');
+            const r = meta.regime_info || {{}};
+            const m = meta.model_meta || {{}};
+
+            if (regBox) {{
+                if (r.regime) {{
+                    const regColors = {{
+                        'TREND_BULL': '#10b981',
+                        'BULL_SUPPORT': '#3b82f6',
+                        'CHOPPY': '#f59e0b',
+                        'GAP_FADE': '#ef4444'
+                    }};
+                    const rc = regColors[r.regime] || '#94a3b8';
+                    const brdSign = (r.breadth_chg || 0) >= 0 ? '+' : '';
+                    const gapSign = (r.gap_med || 0) >= 0 ? '+' : '';
+                    const liveTag = r.is_live_session ? '🟢 LIVE' : `📅 ${{r.date}} ${{r.hhmm}}`;
+                    regBox.innerHTML = `
+                        <span style="font-weight:700; color:#e2e8f0;">Market Regime (${{liveTag}}):</span>
+                        <span style="background:${{rc}}22; border:1px solid ${{rc}}66; color:${{rc}}; padding:3px 10px; border-radius:999px; font-weight:800;">${{r.regime}}</span>
+                        <span style="color:#cbd5e1;">Breadth: <strong>${{r.breadth_pct}}%</strong> <span style="color:${{(r.breadth_chg || 0) >= 0 ? '#10b981' : '#ef4444'}};">(${{brdSign}}${{r.breadth_chg}}%)</span></span>
+                        <span style="color:#cbd5e1;">45m Slope+: <strong>${{r.pos_h45}}%</strong></span>
+                        <span style="color:#cbd5e1;">Med Gap: <strong>${{gapSign}}${{r.gap_med}}%</strong></span>
+                    `;
+                }} else {{
+                    regBox.innerHTML = '<span style="color:var(--text-muted);">Regime data pending...</span>';
+                }}
+            }}
+
+            if (mlBox) {{
+                const bm = meta.bear_model_meta || {{}};
+                const parts = [];
+                if (m.trained_samples > 0) {{
+                    const hiTxt = m.high_wr !== null && m.high_wr !== undefined ? `ML&ge;60%: ${{m.high_wr}}% WR (PF ${{m.high_pf}})` : '';
+                    parts.push(`<span style="color:#34d399; font-weight:700;">🟢 Call ML (${{m.trained_samples}}t): ${{hiTxt}}</span>`);
+                }}
+                if (bm.trained_samples > 0) {{
+                    const bhiTxt = bm.high_wr !== null && bm.high_wr !== undefined ? `ML&ge;60%: ${{bm.high_wr}}% WR (PF ${{bm.high_pf}})` : '';
+                    parts.push(`<span style="color:#f87171; font-weight:700;">🔴 Put ML (${{bm.trained_samples}}t): ${{bhiTxt}}</span>`);
+                }}
+                const drvTxt = (m.top_drivers || []).slice(0, 3).map(d =>
+                    `<span style="background:rgba(15,23,42,0.8); border:1px solid var(--border); padding:2px 7px; border-radius:6px; color:${{d.weight >= 0 ? '#34d399' : '#fca5a5'}};">${{d.weight >= 0 ? '+' : ''}}${{d.name}}</span>`
+                ).join(' ');
+                mlBox.innerHTML = parts.length > 0
+                    ? `<span style="font-weight:700; color:#c4b5fd;">🧠 Walk-Forward ML:</span> ${{parts.join(' &bull; ')}} ${{drvTxt}}`
+                    : '<span style="color:var(--text-muted);">🧠 ML warming up (needs &ge;25 closed trades)</span>';
+            }}
+        }}
+
         function computeEdgeStats(rows) {{
             const highConvCount = rows.filter(r => r[5] === 'HIGH CONVICTION').length;
             const stdCount = rows.length - highConvCount;
             const activeCount = rows.filter(r => r[9] === 'ACTIVE').length;
             const eodCount = rows.filter(r => r[9] === 'EOD').length;
+            const trailCount = rows.filter(r => r[9] === 'TRAIL_SL').length;
             const slCount = rows.filter(r => r[9] === 'SL_HIT').length;
 
             const simRows = rows.filter(r => r[8] !== null && r[8] !== undefined);
@@ -5295,24 +5594,26 @@ def generate_dashboard(symbols):
             const avgMae = maeVals.length > 0 ? maeVals.reduce((a, b) => a + b, 0) / maeVals.length : null;
 
             return {{
-                total: rows.length, highConvCount, stdCount, activeCount, eodCount, slCount,
+                total: rows.length, highConvCount, stdCount, activeCount, eodCount, trailCount, slCount,
                 winPct, grossWin, grossLoss, netRet, avgRet, pf, avgMfe, avgMae
             }};
         }}
 
         function buildEdgeRowsHtml(rows) {{
             if (rows.length === 0) {{
-                return '<tr><td colspan="13" style="text-align:center; padding: 24px; color: var(--text-muted);">No HighBeta ORB15 signals match the current filters.</td></tr>';
+                return '<tr><td colspan="14" style="text-align:center; padding: 24px; color: var(--text-muted);">No signals match the current filters.</td></tr>';
             }}
             const displayRows = rows.slice(0, 300);
             let htmlOut = '';
             for (const r of displayRows) {{
-                const [ts, sym, setupCode, side, p, convTag, slPct, latPx, simRet, simState, hitTime, mfe, mae, atrPct, breadthPct, volPace, oiPct, pcr, gapPct, sigHhmm, ret3Pct] = r;
+                const [ts, sym, setupCode, side, p, convTag, slPct, latPx, simRet, simState, hitTime, mfe, mae, atrPct, breadthPct, volPace, oiPct, pcr, gapPct, sigHhmm, ret3Pct, mlScore, mlReasons, radarTier, regime, clusterCnt] = r;
                 const entryDate = (ts || '').slice(0, 10);
                 const entryTimeMin = (ts || '').slice(11, 16);
-                const isHighlightConv = (convTag === 'HIGH CONVICTION' || convTag === 'ABSORB + SNIPER');
+                const isPut = (side === 'BUY PE' || (setupCode || '').startsWith('BEAR_'));
+                const isHighlightConv = (convTag === 'HIGH CONVICTION' || convTag === 'ABSORB + SNIPER' || convTag === 'DIST + SNIPER');
                 const convLabel = convTag === 'HIGH CONVICTION' ? '★ HIGH CONV'
                     : convTag === 'ABSORB + SNIPER' ? '🔥 ABSORB'
+                    : convTag === 'DIST + SNIPER' ? '🔻 DIST'
                     : convTag === 'COIL + SNIPER' ? '💎 COIL'
                     : convTag === 'READY SNIPER' ? '⚡ READY'
                     : 'STANDARD';
@@ -5320,13 +5621,25 @@ def generate_dashboard(symbols):
                     ? `<span style="color:#fbbf24; background:rgba(251,191,36,0.16); padding:2px 7px; border-radius:6px; font-size:10px; font-weight:700;">${{convLabel}}</span>`
                     : `<span style="color:#94a3b8; background:rgba(148,163,184,0.12); padding:2px 7px; border-radius:6px; font-size:10px; font-weight:600;">${{convLabel}}</span>`;
 
-                const slPx = p !== null ? p * (1 - slPct / 100) : null;
+                const actionPill = isPut
+                    ? `<span style="color: #f87171; font-weight: bold; background: rgba(239,68,68,0.16); padding: 3px 8px; border-radius: 6px; font-size: 11px;">🔴 BUY PE</span>`
+                    : `<span style="color: #10b981; font-weight: bold; background: rgba(16,185,129,0.12); padding: 3px 8px; border-radius: 6px; font-size: 11px;">🟢 BUY CE</span>`;
+
+                const radarPill = radarTier
+                    ? ` <span style="color:#c4b5fd; background:rgba(139,92,246,0.18); padding:1px 6px; border-radius:5px; font-size:10px; font-weight:700;">${{radarTier}}</span>`
+                    : '';
+
+                const slPx = p !== null ? (isPut ? p * (1 + slPct / 100) : p * (1 - slPct / 100)) : null;
+                const slSign = isPut ? '+' : '-';
 
                 let stLabel = simState || 'ACTIVE';
                 let stColor = '#3b82f6';
                 if (simState === 'SL_HIT') {{
                     stLabel = `🛑 CUT SL @ ${{hitTime || ''}}`;
                     stColor = '#ef4444';
+                }} else if (simState === 'TRAIL_SL') {{
+                    stLabel = `🛡️ TRAIL @ ${{hitTime || ''}}`;
+                    stColor = '#10b981';
                 }} else if (simState === 'ACTIVE') {{
                     stLabel = hitTime ? `🔵 HOLD @ ${{hitTime}}` : '🔵 HOLD';
                     stColor = '#60a5fa';
@@ -5347,13 +5660,21 @@ def generate_dashboard(symbols):
                 const oiStr = oiPct !== null && oiPct !== undefined ? `${{oiPct >= 0 ? '+' : ''}}${{oiPct.toFixed(1)}}%` : '—';
                 const pcrStr = pcr !== null && pcr !== undefined ? pcr.toFixed(2) : '—';
 
+                const mlVal = (mlScore !== null && mlScore !== undefined) ? mlScore : null;
+                const mlColor = mlVal === null ? '#94a3b8' : mlVal >= 65 ? '#10b981' : mlVal >= 55 ? '#60a5fa' : mlVal >= 50 ? '#fbbf24' : '#ef4444';
+                const mlBadge = mlVal !== null
+                    ? `<span style="color:${{mlColor}}; background:${{mlColor}}20; border:1px solid ${{mlColor}}44; padding:2px 7px; border-radius:6px; font-size:11px; font-weight:800;">${{mlVal.toFixed(0)}}%</span>`
+                    : '—';
+                const regTag = regime ? `<span style="color:#94a3b8; font-size:10px;">${{regime}}</span>` : '';
+                const drvTag = mlReasons ? `<div style="font-size:10px; color:#cbd5e1; margin-top:2px;">${{mlReasons}}</div>` : '';
+
                 htmlOut += `
                 <tr>
                     <td style="font-size: 12px;"><strong style="color:#fff;">${{entryTimeMin}}</strong> <span style="font-size:10px; color:var(--text-muted);">(sig ${{sigHhmm || entryTimeMin}}) &bull; ${{entryDate}}</span></td>
-                    <td style="white-space: nowrap;"><span style="color: #10b981; font-weight: bold; background: rgba(16,185,129,0.12); padding: 3px 8px; border-radius: 6px; font-size: 11px;">🟢 BUY</span> ${{convBadge}}</td>
+                    <td style="white-space: nowrap;">${{actionPill}} ${{convBadge}}${{radarPill}}</td>
                     <td style="font-weight: bold; color: #fff;">${{sym}}</td>
                     <td style="font-weight: 600;">${{p !== null ? '₹' + p.toFixed(2) : '—'}}</td>
-                    <td style="color: #ef4444; font-weight: 600;">${{slPx !== null ? '₹' + slPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(-${{slPct}}%)</span></td>
+                    <td style="color: #ef4444; font-weight: 600;">${{slPx !== null ? '₹' + slPx.toFixed(2) : '—'}} <span style="font-size:10px; color:var(--text-muted);">(${{slSign}}${{slPct}}%)</span></td>
                     <td>${{latPx !== null ? '₹' + latPx.toFixed(2) : '—'}}</td>
                     <td><span style="color: ${{stColor}}; font-weight: bold; background: ${{stColor}}18; padding: 2px 8px; border-radius: 12px; font-size: 11px;">${{stLabel}}</span></td>
                     <td style="font-weight: bold; color: ${{retColor}};">${{retStr}}</td>
@@ -5362,6 +5683,7 @@ def generate_dashboard(symbols):
                     <td style="font-weight: bold; color: #60a5fa;">${{brStr}}</td>
                     <td style="font-weight: bold; color: ${{vpColor}};">${{vpStr}}</td>
                     <td style="font-size: 11px; color: #cbd5e1;">${{oiStr}} / ${{pcrStr}}</td>
+                    <td><div>${{mlBadge}} ${{regTag}}</div>${{drvTag}}</td>
                 </tr>`;
             }}
             return htmlOut;
@@ -5369,14 +5691,17 @@ def generate_dashboard(symbols):
 
         function renderEdgeScanner() {{
             if (!edgeScannerRows.length) parseEdgeAlerts();
+            renderEdgeMeta();
             const container = document.getElementById('edge-approaches-container');
             if (!container) return;
 
             const dateFilter = document.getElementById('inp-edge-date').value || 'ALL';
             localStorage.setItem('edge_filter_date', dateFilter);
 
+            const dirFilter = document.getElementById('inp-edge-dir')?.value || 'ALL';
             const convFilter = document.getElementById('inp-edge-side').value || 'ALL';
             const statusFilter = document.getElementById('inp-edge-status').value || 'ALL';
+            const mlFilter = document.getElementById('inp-edge-ml')?.value || 'ALL';
             const symFilter = (document.getElementById('inp-edge-symbol').value || '').trim().toUpperCase();
             const sortBy = document.getElementById('inp-edge-sort').value || 'time_desc';
             const dedup = document.getElementById('inp-edge-dedup').checked;
@@ -5384,13 +5709,19 @@ def generate_dashboard(symbols):
             let commonFiltered = edgeScannerRows.filter(r => {{
                 const ts = r[0] || '';
                 const sym = r[1] || '';
+                const sideVal = r[3] || 'BUY CE';
                 const conv = r[5] || '';
                 const simState = r[9];
+                const mlScore = r[21];
 
                 if (dateFilter !== 'ALL' && ts.slice(0, 10) !== dateFilter) return false;
+                if (dirFilter !== 'ALL' && sideVal !== dirFilter) return false;
                 if (convFilter === 'HIGH CONVICTION' && conv !== 'HIGH CONVICTION') return false;
                 if (convFilter === 'STANDARD' && conv === 'HIGH CONVICTION') return false;
                 if (statusFilter !== 'ALL' && simState !== statusFilter) return false;
+                if (mlFilter === '60' && (mlScore === null || mlScore === undefined || mlScore < 60)) return false;
+                if (mlFilter === '50' && (mlScore === null || mlScore === undefined || mlScore < 50)) return false;
+                if (mlFilter === 'LOW' && (mlScore === null || mlScore === undefined || mlScore >= 50)) return false;
                 if (symFilter && !sym.toUpperCase().includes(symFilter)) return false;
                 return true;
             }});
@@ -5410,6 +5741,7 @@ def generate_dashboard(symbols):
             }}
 
             commonFiltered.sort((a, b) => {{
+                if (sortBy === 'ml_desc') return (b[21] ?? -1) - (a[21] ?? -1);
                 if (sortBy === 'time_asc') return a[0].localeCompare(b[0]);
                 if (sortBy === 'ret_desc') return (b[8] ?? -999) - (a[8] ?? -999);
                 if (sortBy === 'vr_desc') return (b[15] ?? -999) - (a[15] ?? -999);
@@ -5424,7 +5756,7 @@ def generate_dashboard(symbols):
 
             if (tot.winPct !== null) {{
                 document.getElementById('edge-kpi-win').textContent = tot.winPct.toFixed(1) + '%';
-                document.getElementById('edge-kpi-win-sub').textContent = `EOD: ${{tot.eodCount}} | SL: ${{tot.slCount}}`;
+                document.getElementById('edge-kpi-win-sub').textContent = `EOD: ${{tot.eodCount}} | Trail: ${{tot.trailCount}} | SL: ${{tot.slCount}}`;
                 document.getElementById('edge-kpi-pf').textContent = tot.pf.toFixed(2);
                 document.getElementById('edge-kpi-pf').style.color = tot.pf >= 1.5 ? '#10b981' : tot.pf >= 1.0 ? '#fbbf24' : '#ef4444';
                 document.getElementById('edge-kpi-pf-sub').textContent = `+${{tot.grossWin.toFixed(1)}}% / -${{tot.grossLoss.toFixed(1)}}%`;
@@ -5433,7 +5765,7 @@ def generate_dashboard(symbols):
                 document.getElementById('edge-kpi-avg').textContent = `Avg: ${{(tot.avgRet >= 0 ? '+' : '') + tot.avgRet.toFixed(3)}}% / trade`;
             }} else {{
                 document.getElementById('edge-kpi-win').textContent = '—';
-                document.getElementById('edge-kpi-win-sub').textContent = 'EOD: 0 | SL: 0';
+                document.getElementById('edge-kpi-win-sub').textContent = 'EOD: 0 | Trail: 0 | SL: 0';
                 document.getElementById('edge-kpi-pf').textContent = '—';
                 document.getElementById('edge-kpi-pf-sub').textContent = 'Gross Win / Gross Loss';
                 document.getElementById('edge-kpi-net').textContent = '—';
@@ -5462,7 +5794,7 @@ def generate_dashboard(symbols):
                             <div style="font-size: 12px; color: var(--text-muted);">${{app.rule}} &bull; <strong style="color:#cbd5e1;">${{countCap}}</strong> (${{tot.activeCount}} Active)</div>
                         </div>
                         <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 12px; font-weight: bold;">
-                            <span style="background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); padding: 4px 10px; border-radius: 6px; color: #fff;">${{winBadge}} (EOD ${{tot.eodCount}} / SL ${{tot.slCount}})</span>
+                            <span style="background: rgba(15, 23, 42, 0.8); border: 1px solid var(--border); padding: 4px 10px; border-radius: 6px; color: #fff;">${{winBadge}} (EOD ${{tot.eodCount}} / Trail ${{tot.trailCount}} / SL ${{tot.slCount}})</span>
                             <span style="background: ${{pfColor}}18; border: 1px solid ${{pfColor}}40; padding: 4px 10px; border-radius: 6px; color: ${{pfColor}};">${{pfBadge}}</span>
                             <span style="background: ${{netColor}}18; border: 1px solid ${{netColor}}40; padding: 4px 10px; border-radius: 6px; color: ${{netColor}};">Net: ${{netBadge}}</span>
                         </div>
@@ -5475,7 +5807,7 @@ def generate_dashboard(symbols):
                                     <th>Action &amp; Conviction</th>
                                     <th>Symbol</th>
                                     <th>Entry ₹</th>
-                                    <th>Hard SL ₹</th>
+                                    <th>ATR SL ₹</th>
                                     <th>Live / Exit ₹</th>
                                     <th>Status &amp; Time</th>
                                     <th>Net P&amp;L %</th>
@@ -5484,6 +5816,7 @@ def generate_dashboard(symbols):
                                     <th>Breadth %</th>
                                     <th>Vol Pace</th>
                                     <th>OI% / PCR</th>
+                                    <th>ML Score &amp; Intel</th>
                                 </tr>
                             </thead>
                             <tbody>
@@ -5503,8 +5836,8 @@ def generate_dashboard(symbols):
             renderEdgeScanner();
         }}
 
-        // ── Morning Sniper Tab Logic (Pre-Market Coiled Radar + 09:30 Sniper) ──
-        let sniperPayload = {{ radar_asof: '', radar: [], sniper: [] }};
+        // ── Morning Sniper Tab Logic (Bull + Bear Coiled Radars + 09:30 Call & Put Snipers) ──
+        let sniperPayload = {{ radar_asof: '', radar: [], sniper: [], bear_radar: [], bear_sniper: [] }};
         let seenSniperTickets = new Set();
         let sniperPrimed = false;
 
@@ -5515,13 +5848,13 @@ def generate_dashboard(symbols):
                 sniperPayload = JSON.parse(el.textContent.trim());
             }} catch (e) {{
                 console.error('Error parsing sniper payload JSON:', e);
-                sniperPayload = {{ radar_asof: '', radar: [], sniper: [] }};
+                sniperPayload = {{ radar_asof: '', radar: [], sniper: [], bear_radar: [], bear_sniper: [] }};
             }}
-            const sniperRows = sniperPayload.sniper || [];
+            const sniperRows = [...(sniperPayload.sniper || []), ...(sniperPayload.bear_sniper || [])].sort((a, b) => (b[0] || '').localeCompare(a[0] || ''));
             const latestDate = sniperRows.length ? (sniperRows[0][0] || '').slice(0, 10) : '';
             const newShots = [];
             for (const r of sniperRows) {{
-                const key = r[0] + '|' + r[1];
+                const key = r[0] + '|' + r[1] + '|' + r[2];
                 if (!seenSniperTickets.has(key)) {{
                     seenSniperTickets.add(key);
                     if (sniperPrimed && r[0].slice(0, 10) === latestDate) {{
@@ -5537,7 +5870,7 @@ def generate_dashboard(symbols):
                     playAudioPattern('tada');
                 }}
                 if (typeof showToast === 'function') {{
-                    showToast(`🔭 09:30 SNIPER SHOT: ${{s[1]}} @ ₹${{s[4] !== null ? s[4].toFixed(2) : ''}} (${{s[5]}})`, false);
+                    showToast(`🔭 09:30 SNIPER (${{s[3]}}): ${{s[1]}} @ ₹${{s[4] !== null ? s[4].toFixed(2) : ''}} (${{s[5]}})`, false);
                 }}
             }}
             return sniperPayload;
@@ -5548,7 +5881,8 @@ def generate_dashboard(symbols):
             const sel = document.getElementById('inp-sniper-date');
             if (!sel) return;
             const prevVal = sel.value || 'ALL';
-            const dates = Array.from(new Set((data.sniper || []).map(r => (r[0] || '').slice(0, 10)).filter(Boolean))).sort().reverse();
+            const allSnipers = [...(data.sniper || []), ...(data.bear_sniper || [])];
+            const dates = Array.from(new Set(allSnipers.map(r => (r[0] || '').slice(0, 10)).filter(Boolean))).sort().reverse();
             sel.innerHTML = `<option value="ALL">All Dates (${{dates.length}} days)</option>`;
             dates.forEach((d, idx) => {{
                 const opt = document.createElement('option');
@@ -5560,6 +5894,8 @@ def generate_dashboard(symbols):
         }}
 
         function resetSniperFilters() {{
+            const dirSel = document.getElementById('inp-sniper-dir');
+            if (dirSel) dirSel.value = 'ALL';
             document.getElementById('inp-sniper-date').value = 'ALL';
             document.getElementById('inp-sniper-conv').value = 'ALL';
             document.getElementById('inp-sniper-status').value = 'ALL';
@@ -5568,16 +5904,23 @@ def generate_dashboard(symbols):
         }}
 
         function renderSniperTab() {{
-            if (!sniperPayload.radar.length && !sniperPayload.sniper.length) parseSniperPayload();
+            if (!(sniperPayload.radar || []).length && !(sniperPayload.sniper || []).length && !(sniperPayload.bear_radar || []).length) parseSniperPayload();
             const asofEl = document.getElementById('sniper-radar-asof');
             if (asofEl) asofEl.textContent = sniperPayload.radar_asof || '—';
 
-            // 1. Render Pre-Market Coiled Radar
+            const dirF = document.getElementById('inp-sniper-dir')?.value || 'ALL';
+
+            // 1. Render Pre-Market Coiled Radar (Bull + Bear)
             const tierF = document.getElementById('inp-radar-tier')?.value || 'ALL';
             const minAtr = parseFloat(document.getElementById('inp-radar-min-atr')?.value) || 0;
             const symF = (document.getElementById('inp-radar-sym')?.value || '').trim().toUpperCase();
 
-            const radarFiltered = (sniperPayload.radar || []).filter(r => {{
+            const combinedRadar = [
+                ...(dirF === 'PE' ? [] : (sniperPayload.radar || []).map(r => ({{ r, isBear: false }}))),
+                ...(dirF === 'CE' ? [] : (sniperPayload.bear_radar || []).map(r => ({{ r, isBear: true }}))),
+            ];
+
+            const radarFiltered = combinedRadar.filter(({{ r }}) => {{
                 if (tierF !== 'ALL' && r[2] !== tierF) return false;
                 if ((r[9] || 0) < minAtr) return false;
                 if (symF && !r[1].toUpperCase().includes(symF)) return false;
@@ -5592,13 +5935,21 @@ def generate_dashboard(symbols):
                 if (radarFiltered.length === 0) {{
                     rTbody.innerHTML = '<tr><td colspan="12" style="text-align:center; padding:20px; color:var(--text-muted);">No Pre-Market Coiled candidates match filters.</td></tr>';
                 }} else {{
-                    rTbody.innerHTML = radarFiltered.map(r => {{
-                        const [dt, sym, tier, closePx, trigHigh, nearH20, absCnt, maxVr5, lastVr, atrPct, nr4, coil, ret3, oiPct, pcr] = r;
-                        const tBadge = tier === 'ABSORB'
-                            ? '<span style="color:#fbbf24; background:rgba(251,191,36,0.16); padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700;">🔥 ABSORB</span>'
-                            : tier === 'COIL'
-                            ? '<span style="color:#38bdf8; background:rgba(56,189,248,0.16); padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700;">💎 COIL</span>'
-                            : '<span style="color:#a78bfa; background:rgba(167,139,250,0.16); padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700;">⚡ READY</span>';
+                    const tierStyles = {{
+                        'ABSORB': ['🔥 ABSORB', '#fbbf24', 'rgba(251,191,36,0.16)'],
+                        'COIL': ['💎 COIL', '#38bdf8', 'rgba(56,189,248,0.16)'],
+                        'READY': ['⚡ READY', '#a78bfa', 'rgba(167,139,250,0.16)'],
+                        'DIST': ['🔻 DIST', '#f87171', 'rgba(239,68,68,0.18)'],
+                        'COIL_BEAR': ['🧊 COIL BEAR', '#fb7185', 'rgba(251,113,133,0.16)'],
+                        'READY_BEAR': ['🎯 READY BEAR', '#f97316', 'rgba(249,115,22,0.16)']
+                    }};
+                    rTbody.innerHTML = radarFiltered.map(({{ r, isBear }}) => {{
+                        const [dt, sym, tier, closePx, trigPx, nearPct, cnt5, maxVr5, lastVr, atrPct, nr4, coil, ret3, oiPct, pcr] = r;
+                        const [tLbl, tCol, tBg] = tierStyles[tier] || [tier, '#94a3b8', 'rgba(148,163,184,0.14)'];
+                        const tBadge = `<span style="color:${{tCol}}; background:${{tBg}}; padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700;">${{tLbl}}</span>`;
+                        const trigStr = isBear
+                            ? `<span style="font-weight:bold; color:#f87171;">&lt; ₹${{trigPx.toFixed(2)}}</span>`
+                            : `<span style="font-weight:bold; color:#10b981;">&gt; ₹${{trigPx.toFixed(2)}}</span>`;
                         const r3Color = ret3 >= 0 ? '#10b981' : '#ef4444';
                         const oiStr = oiPct !== null && oiPct !== undefined ? `${{oiPct >= 0 ? '+' : ''}}${{oiPct.toFixed(1)}}%` : '—';
                         const pcrStr = pcr !== null && pcr !== undefined ? pcr.toFixed(2) : '—';
@@ -5607,9 +5958,9 @@ def generate_dashboard(symbols):
                             <td>${{tBadge}}</td>
                             <td style="font-weight:bold; color:#fff;">${{sym}}</td>
                             <td>₹${{closePx.toFixed(2)}}</td>
-                            <td style="font-weight:bold; color:#10b981;">&gt; ₹${{trigHigh.toFixed(2)}}</td>
-                            <td style="font-weight:600; color:#60a5fa;">${{nearH20.toFixed(2)}}%</td>
-                            <td style="font-weight:700; color:${{absCnt > 0 ? '#fbbf24' : '#94a3b8'}};">${{absCnt}}d</td>
+                            <td>${{trigStr}}</td>
+                            <td style="font-weight:600; color:#60a5fa;">${{nearPct.toFixed(2)}}%</td>
+                            <td style="font-weight:700; color:${{cnt5 > 0 ? '#fbbf24' : '#94a3b8'}};">${{cnt5}}d</td>
                             <td>${{maxVr5.toFixed(0)}}%</td>
                             <td style="color:${{lastVr <= 85 ? '#38bdf8' : '#cbd5e1'}};">${{lastVr.toFixed(0)}}%</td>
                             <td style="font-weight:600;">${{atrPct.toFixed(2)}}%</td>
@@ -5621,13 +5972,18 @@ def generate_dashboard(symbols):
                 }}
             }}
 
-            // 2. Render 09:30 Sniper KPIs & Signals
+            // 2. Render 09:30 Sniper KPIs & Signals (Calls + Puts)
             const sDate = document.getElementById('inp-sniper-date')?.value || 'ALL';
             const sConv = document.getElementById('inp-sniper-conv')?.value || 'ALL';
             const sStat = document.getElementById('inp-sniper-status')?.value || 'ALL';
             const sSym = (document.getElementById('inp-sniper-sym')?.value || '').trim().toUpperCase();
 
-            const sFiltered = (sniperPayload.sniper || []).filter(r => {{
+            const allSniperTrades = [
+                ...(dirF === 'PE' ? [] : (sniperPayload.sniper || [])),
+                ...(dirF === 'CE' ? [] : (sniperPayload.bear_sniper || [])),
+            ].sort((a, b) => (b[0] || '').localeCompare(a[0] || ''));
+
+            const sFiltered = allSniperTrades.filter(r => {{
                 if (sDate !== 'ALL' && (r[0] || '').slice(0, 10) !== sDate) return false;
                 if (sConv !== 'ALL' && r[5] !== sConv) return false;
                 if (sStat !== 'ALL' && r[9] !== sStat) return false;
@@ -5636,16 +5992,16 @@ def generate_dashboard(symbols):
             }});
 
             const st = computeEdgeStats(sFiltered);
-            const absCount = sFiltered.filter(r => r[5] === 'ABSORB + SNIPER').length;
-            const coilCount = sFiltered.filter(r => r[5] === 'COIL + SNIPER').length;
+            const ceCount = sFiltered.filter(r => r[3] === 'BUY CE').length;
+            const peCount = sFiltered.filter(r => r[3] === 'BUY PE').length;
 
             document.getElementById('sniper-kpi-count').textContent = st.total;
-            document.getElementById('sniper-kpi-sub').textContent = `${{absCount}} Absorb | ${{coilCount}} Coil`;
+            document.getElementById('sniper-kpi-sub').textContent = `${{ceCount}} CE | ${{peCount}} PE`;
             document.getElementById('sniper-kpi-active').textContent = `${{st.activeCount}} Active`;
 
             if (st.winPct !== null) {{
                 document.getElementById('sniper-kpi-win').textContent = st.winPct.toFixed(1) + '%';
-                document.getElementById('sniper-kpi-win-sub').textContent = `EOD: ${{st.eodCount}} | SL: ${{st.slCount}}`;
+                document.getElementById('sniper-kpi-win-sub').textContent = `EOD: ${{st.eodCount}} | Trail: ${{st.trailCount}} | SL: ${{st.slCount}}`;
                 document.getElementById('sniper-kpi-pf').textContent = st.pf.toFixed(2);
                 document.getElementById('sniper-kpi-pf').style.color = st.pf >= 1.5 ? '#10b981' : '#fbbf24';
                 document.getElementById('sniper-kpi-pf-sub').textContent = `+${{st.grossWin.toFixed(1)}}% / -${{st.grossLoss.toFixed(1)}}%`;
@@ -5669,6 +6025,304 @@ def generate_dashboard(symbols):
             renderSniperTab();
         }}
 
+        // ── Today's Gold Summary Tab Logic (Calls + Puts) ──
+        let goldSideFilter = localStorage.getItem('gold_side_filter') || 'ALL';
+
+        function setGoldSideFilter(side) {{
+            goldSideFilter = side || 'ALL';
+            localStorage.setItem('gold_side_filter', goldSideFilter);
+            document.querySelectorAll('.gold-side-btn').forEach(btn => {{
+                const active = btn.getAttribute('data-side') === goldSideFilter;
+                btn.style.background = active ? '#3b82f6' : '#0f172a';
+                btn.style.borderColor = active ? '#3b82f6' : 'var(--border)';
+                btn.style.color = active ? '#fff' : (btn.getAttribute('data-side') === 'CE' ? '#34d399' : btn.getAttribute('data-side') === 'PE' ? '#f87171' : '#cbd5e1');
+            }});
+            renderGoldTab();
+        }}
+
+        function parseGoldPayload() {{
+            const el = document.getElementById('gold-data-json');
+            if (!el || !el.textContent.trim()) return {{}};
+            try {{
+                return JSON.parse(el.textContent.trim());
+            }} catch (e) {{
+                console.error('Error parsing gold payload JSON:', e);
+                return {{}};
+            }}
+        }}
+
+        function renderGoldOnDeckRows(rows, isPut, mode) {{
+            if (!rows || rows.length === 0) {{
+                const emptyMsg = mode === 'PULLBACK'
+                    ? (isPut
+                        ? 'No low-risk VWAP bounce-rejection Put setups meet the strict Short-OI/45m- filter right now.'
+                        : 'No low-risk VWAP pullback Call setups meet the strict OI/PCR filter right now.')
+                    : (isPut ? 'No non-extended Put setups currently meet the Gold quality filters.' : 'No non-extended Call setups currently meet the Gold quality filters.');
+                return `<tr><td colspan="8" style="text-align:center; padding:18px; color:var(--text-muted);">${{emptyMsg}}</td></tr>`;
+            }}
+            const tierLabels = {{
+                'ABSORB': '🔥 ABSORB', 'COIL': '💎 COIL', 'READY': '⚡ READY',
+                'DIST': '🔻 DIST', 'COIL_BEAR': '🧊 COIL', 'READY_BEAR': '🎯 READY', 'LIVE': '📡 LIVE'
+            }};
+            return rows.map(d => {{
+                const scCol = d.score >= 85 ? (isPut ? '#f87171' : '#10b981') : d.score >= 70 ? '#60a5fa' : '#fbbf24';
+                const chgTxt = d.day_chg !== null && d.day_chg !== undefined ? `<span style="color:${{d.day_chg >= 0 ? '#10b981' : '#ef4444'}}; font-weight:700;">${{d.day_chg >= 0 ? '+' : ''}}${{d.day_chg.toFixed(2)}}%</span>` : '—';
+                const tierPill = tierLabels[d.tier] || '📡 LIVE';
+                const trigTxt = isPut
+                    ? (d.above_trig ? `<span style="color:#f87171; font-weight:700;">Below ₹${{d.trig.toFixed(1)}}</span>` : `<span style="color:#fbbf24; font-weight:700;">&lt; ₹${{d.trig.toFixed(1)}}</span>`)
+                    : (d.above_trig ? `<span style="color:#10b981; font-weight:700;">Above ₹${{d.trig.toFixed(1)}}</span>` : `<span style="color:#fbbf24; font-weight:700;">&gt; ₹${{d.trig.toFixed(1)}}</span>`);
+                const vpTxt = d.vol_pace !== null && d.vol_pace !== undefined ? `${{d.vol_pace.toFixed(0)}}%` : '—';
+                const oiTxt = d.oi_pct !== null && d.oi_pct !== undefined ? `${{d.oi_pct >= 0 ? '+' : ''}}${{d.oi_pct.toFixed(1)}}%` : '—';
+                const pcrTxt = d.pcr !== null && d.pcr !== undefined ? d.pcr.toFixed(2) : '—';
+                const rsiTxt = d.rsi !== null && d.rsi !== undefined ? d.rsi.toFixed(0) : '—';
+                const slSign = isPut ? '+' : '-';
+                return `
+                <tr>
+                    <td><span style="color:${{scCol}}; background:${{scCol}}20; border:1px solid ${{scCol}}55; padding:3px 9px; border-radius:8px; font-weight:800; font-size:12px;">${{d.score}}</span></td>
+                    <td><strong style="color:#fff;">${{d.sym}}</strong> <span style="font-size:10px; color:#cbd5e1; background:rgba(148,163,184,0.14); padding:2px 6px; border-radius:5px;">${{tierPill}}</span></td>
+                    <td><strong>₹${{d.px.toFixed(2)}}</strong> (${{chgTxt}})</td>
+                    <td>${{trigTxt}}</td>
+                    <td style="color:#ef4444; font-weight:600;">${{slSign}}${{d.sl_pct}}%</td>
+                    <td style="font-weight:700; color:${{(d.vol_pace || 0) >= 200 ? '#fbbf24' : '#10b981'}};">${{vpTxt}}</td>
+                    <td style="font-size:11px; color:#cbd5e1;">${{oiTxt}} / ${{pcrTxt}} / R${{rsiTxt}}</td>
+                    <td style="font-size:11px;"><div style="color:${{isPut ? '#fca5a5' : '#34d399'}}; font-weight:600;">${{d.why}}</div><div style="color:#fbbf24;">${{d.caution}}</div></td>
+                </tr>`;
+            }}).join('');
+        }}
+
+        let seenAlgo70Keys = new Set();
+        let algo70Primed = false;
+
+        function renderGoldAlgo70() {{
+            const wrap = document.getElementById('gold-algo70-wrap');
+            const subEl = document.getElementById('gold-algo70-sub');
+            const jsonEl = document.getElementById('algo70-data-json');
+            if (!wrap || !jsonEl) return;
+            let payload = {{ asof: '', scanned: 0, items: [] }};
+            try {{
+                if (jsonEl.textContent.trim()) payload = JSON.parse(jsonEl.textContent.trim());
+            }} catch (e) {{
+                console.error('Error parsing algo70 JSON:', e);
+            }}
+            const allItems = payload.items || [];
+            const newHits = [];
+            for (const x of allItems) {{
+                if (x.action_mode === 'ACTIVE_TODAY') {{
+                    const k = (x.today_dt || '') + '|' + x.symbol + '|' + x.archetype;
+                    if (!seenAlgo70Keys.has(k)) {{
+                        seenAlgo70Keys.add(k);
+                        if (algo70Primed) newHits.push(x);
+                    }}
+                }}
+            }}
+            algo70Primed = true;
+            if (newHits.length > 0) {{
+                const h = newHits[0];
+                const soundCb = document.getElementById('inp-edge-sound');
+                if (soundCb && soundCb.checked && typeof playAudioPattern === 'function') {{
+                    playAudioPattern('tada');
+                }}
+                if (typeof showToast === 'function') {{
+                    showToast(`🧬 70%+ PROVEN BUY ${{h.direction}}: ${{h.symbol}} (${{h.archetype}}) @ ₹${{h.close}} | 60d WR ${{h.st60_pwr}}%`, false);
+                }}
+            }}
+
+            const filtered = allItems.filter(x => {{
+                if (goldSideFilter === 'CE') return x.direction === 'CE';
+                if (goldSideFilter === 'PE') return x.direction === 'PE';
+                return true;
+            }});
+            const activeCnt = filtered.filter(x => x.action_mode === 'ACTIVE_TODAY').length;
+            const armedCnt = filtered.filter(x => x.action_mode === 'ARMED_NEXT').length;
+            if (subEl) {{
+                subEl.textContent = `Scanned ${{payload.scanned || 0}} F&O Futures (As Of ${{payload.asof || '—'}}) | Showing ${{filtered.length}} 70%+ Proven Hits (${{activeCnt}} In Action Today, ${{armedCnt}} Armed Next Open)`;
+            }}
+            if (filtered.length === 0) {{
+                wrap.innerHTML = `<div style="padding: 16px; text-align: center; background: rgba(15,23,42,0.45); border: 1px dashed var(--border); border-radius: 8px; color: var(--text-muted); font-size: 13px;">No 70%+ proven ${{goldSideFilter === 'ALL' ? 'CE/PE' : goldSideFilter}} futures triggered right now. Check the full scanner for Watch &amp; 60%+ setups.</div>`;
+                return;
+            }}
+            const rowsHtml = filtered.map(x => {{
+                const isCe = x.direction === 'CE';
+                const dirCol = isCe ? '#34d399' : '#f87171';
+                const dirBg = isCe ? 'rgba(16,185,129,0.2)' : 'rgba(239,68,68,0.2)';
+                const isAct = x.action_mode === 'ACTIVE_TODAY';
+                const actBadge = isAct
+                    ? `<span class="badge" style="background:rgba(239,68,68,0.25); color:#fca5a5; border:1px solid #f87171;">🔥 IN ACTION</span>`
+                    : `<span class="badge" style="background:rgba(16,185,129,0.25); color:#34d399; border:1px solid #10b981;">🟢 ARMED NEXT</span>`;
+                const proofTxt = x.is_3y
+                    ? `<span class="badge" style="background:rgba(245,158,11,0.25); color:#fbbf24; border:1px solid #f59e0b;">★ 3Y (${{x.dos_pwr}}% | OOS ${{x.dos_oos_pf}})</span><br>`
+                    : '';
+                return `
+                <tr>
+                    <td>${{actBadge}}<br><span style="font-size:10px; color:#9ca3af;">${{x.window}}</span></td>
+                    <td style="font-weight:800; color:#fff; font-size:13px;">${{x.symbol}}</td>
+                    <td><span class="badge" style="background:${{dirBg}}; color:${{dirCol}}; border:1px solid ${{dirCol}};">BUY ${{x.direction}}</span></td>
+                    <td>₹${{x.close !== null ? x.close.toFixed(2) : '—'}} <span style="font-size:10px; color:#9ca3af;">(ATR ${{x.atr_pct !== null ? x.atr_pct + '%' : '—'}})</span><br><span style="font-size:10px; color:#93c5fd;">${{x.today_pnl || ''}}</span></td>
+                    <td style="font-size:11px; white-space:normal;"><strong>${{x.archetype}}</strong><br><code>${{x.rule}}</code><br><span style="color:#93c5fd;">${{x.sl_tp}}</span></td>
+                    <td style="font-size:12px;">${{proofTxt}}60d: <strong style="color:#34d399;">${{x.st60_wr}}% &rarr; ${{x.st60_pwr}}% Part+BE</strong><br><span style="font-size:10px; color:#9ca3af;">n=${{x.st60_n}} | PF=${{x.st60_pf}}</span></td>
+                </tr>`;
+            }}).join('');
+            wrap.innerHTML = `
+                <div class="table-wrap" style="max-height: 360px;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Status &amp; Window</th>
+                                <th>Future</th>
+                                <th>Side</th>
+                                <th>Price &amp; Live Move</th>
+                                <th>70%+ Winning Combination &amp; SL/TP</th>
+                                <th>Proven Success Rate</th>
+                            </tr>
+                        </thead>
+                        <tbody>${{rowsHtml}}</tbody>
+                    </table>
+                </div>`;
+        }}
+
+        function renderGoldTab() {{
+            const g = parseGoldPayload();
+            renderGoldAlgo70();
+            const meta = parseEdgeMeta();
+            const r = meta.regime_info || {{}};
+
+            document.querySelectorAll('.gold-side-btn').forEach(btn => {{
+                const active = btn.getAttribute('data-side') === goldSideFilter;
+                btn.style.background = active ? '#3b82f6' : '#0f172a';
+                btn.style.borderColor = active ? '#3b82f6' : 'var(--border)';
+                btn.style.color = active ? '#fff' : (btn.getAttribute('data-side') === 'CE' ? '#34d399' : btn.getAttribute('data-side') === 'PE' ? '#f87171' : '#cbd5e1');
+            }});
+
+            const card = document.getElementById('gold-verdict-card');
+            const hl = document.getElementById('gold-headline');
+            const det = document.getElementById('gold-detail');
+            const pills = document.getElementById('gold-regime-pills');
+
+            const stanceColors = {{
+                'ACT': '#10b981',
+                'WATCH': '#3b82f6',
+                'PUT_BIAS': '#ef4444',
+                'MANAGE': '#06b6d4',
+                'STANDBY': '#64748b',
+                'WAIT': '#f59e0b',
+                'PREMARKET': '#8b5cf6',
+                'EOD_PREP': '#8b5cf6'
+            }};
+            const sc = stanceColors[g.stance_code] || '#f59e0b';
+            if (card) card.style.borderLeftColor = sc;
+            if (hl) hl.textContent = g.headline || "Today's Gold Summary";
+            if (det) det.textContent = g.detail || '';
+
+            const ceCard = document.getElementById('gold-ce-card');
+            const peCard = document.getElementById('gold-pe-card');
+            if (ceCard) ceCard.style.display = (goldSideFilter === 'PE') ? 'none' : 'block';
+            if (peCard) peCard.style.display = (goldSideFilter === 'CE') ? 'none' : 'block';
+
+            const odTitle = document.getElementById('gold-ondeck-title');
+            const odSub = document.getElementById('gold-ondeck-sub');
+            const putTitle = document.getElementById('gold-put-title');
+            const putSub = document.getElementById('gold-put-sub');
+            if (odTitle && odSub && putTitle && putSub) {{
+                if (g.ondeck_mode === 'PULLBACK') {{
+                    odTitle.textContent = '🟢 Call Setups (CE) — Strict Pullbacks to VWAP (Post-10:30)';
+                    odSub.textContent = 'Quiet OI+ stocks resting within +1% of VWAP (RSI <= 70, Day Chg +0.2% to +1.8%).';
+                    putTitle.textContent = '🔴 Put Setups (PE) — Strict Bounce Rejections at VWAP (Post-10:30)';
+                    putSub.textContent = 'Weak Short-OI+ stocks rejecting at VWAP (45m-, RSI >= 30, Day Chg -0.2% to -1.8%).';
+                }} else if (g.ondeck_mode === 'RADAR_PREP') {{
+                    odTitle.textContent = '🟢 Call Radar (CE) — Coiled Triggers for Next Open';
+                    odSub.textContent = 'Top ABSORB / COIL / READY setups staged for 09:30 bullish breakouts.';
+                    putTitle.textContent = '🔴 Put Radar (PE) — Weak/Distribution Triggers for Next Open';
+                    putSub.textContent = 'Top DIST / COIL_BEAR / READY_BEAR setups staged for 09:30 breakdowns.';
+                }} else {{
+                    odTitle.textContent = '🟢 Call Setups (CE) — Non-Extended Morning Leaders';
+                    odSub.textContent = 'Excludes already-flown names (>+2% day or >+1.2% past trigger), extended 3d chasers, and low-PCR traps.';
+                    putTitle.textContent = '🔴 Put Setups (PE) — Non-Extended Morning Breakdowns';
+                    putSub.textContent = 'Excludes already-crashed names (<-2% day or <-1.2% past trigger), oversold 3d names, and high-PCR support.';
+                }}
+            }}
+
+            if (pills) {{
+                if (r.regime) {{
+                    const rc = r.regime === 'TREND_BULL' ? '#10b981' : r.regime === 'BULL_SUPPORT' ? '#3b82f6' : r.regime === 'CHOPPY' ? '#f59e0b' : '#ef4444';
+                    const brdSign = (r.breadth_chg || 0) >= 0 ? '+' : '';
+                    pills.innerHTML = `
+                        <span style="background:${{rc}}22; border:1px solid ${{rc}}66; color:${{rc}}; padding:4px 10px; border-radius:999px; font-weight:800;">${{r.regime}}</span>
+                        <span style="background:rgba(15,23,42,0.8); border:1px solid var(--border); padding:4px 10px; border-radius:8px; color:#e2e8f0;">Breadth: <strong>${{r.breadth_pct}}%</strong> (${{brdSign}}${{r.breadth_chg}}%)</span>
+                        <span style="background:rgba(15,23,42,0.8); border:1px solid var(--border); padding:4px 10px; border-radius:8px; color:#e2e8f0;">45m+: <strong>${{r.pos_h45}}%</strong></span>
+                        <span style="color:var(--text-muted); font-size:11px;">As of ${{g.asof || (r.date + ' ' + r.hhmm)}}</span>
+                    `;
+                }} else {{
+                    pills.innerHTML = '';
+                }}
+            }}
+
+            // 1. Confirmed Gold Trades (filtered by CE/PE toggle)
+            const confWrap = document.getElementById('gold-confirmed-container');
+            const confirmed = (g.confirmed || []).filter(t => {{
+                if (goldSideFilter === 'CE') return t[3] === 'BUY CE';
+                if (goldSideFilter === 'PE') return t[3] === 'BUY PE';
+                return true;
+            }});
+            if (confWrap) {{
+                if (confirmed.length === 0) {{
+                    confWrap.innerHTML = `<div style="padding: 18px; text-align: center; background: rgba(15,23,42,0.45); border: 1px dashed var(--border); border-radius: 8px; color: var(--text-muted); font-size: 13px;">No confirmed ${{goldSideFilter === 'ALL' ? 'CE/PE' : goldSideFilter}} Edge/Sniper trades match right now. Watch the <strong>On Deck</strong> candidates below.</div>`;
+                }} else {{
+                    confWrap.innerHTML = `
+                        <div class="table-wrap" style="max-height: 320px;">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Entry Time (Sig)</th>
+                                        <th>Action &amp; Conviction</th>
+                                        <th>Symbol</th>
+                                        <th>Entry ₹</th>
+                                        <th>ATR SL ₹</th>
+                                        <th>Live / Exit ₹</th>
+                                        <th>Status &amp; Time</th>
+                                        <th>Net P&amp;L %</th>
+                                        <th>Peak / DD</th>
+                                        <th>ATR / Gap / 3d%</th>
+                                        <th>Breadth %</th>
+                                        <th>Vol Pace</th>
+                                        <th>OI% / PCR</th>
+                                        <th>ML Score &amp; Intel</th>
+                                    </tr>
+                                </thead>
+                                <tbody>${{buildEdgeRowsHtml(confirmed)}}</tbody>
+                            </table>
+                        </div>`;
+                }}
+            }}
+
+            // 2. Call & Put On Deck
+            const odTbody = document.getElementById('gold-ondeck-tbody');
+            if (odTbody) odTbody.innerHTML = renderGoldOnDeckRows(g.on_deck || [], false, g.ondeck_mode);
+
+            const putTbody = document.getElementById('gold-put-ondeck-tbody');
+            if (putTbody) putTbody.innerHTML = renderGoldOnDeckRows(g.put_on_deck || [], true, g.ondeck_mode);
+
+            // 3. Avoid / Traps
+            const avTbody = document.getElementById('gold-avoid-tbody');
+            const avoid = g.avoid || [];
+            if (avTbody) {{
+                if (avoid.length === 0) {{
+                    avTbody.innerHTML = '<tr><td colspan="4" style="text-align:center; padding:16px; color:var(--text-muted);">No major opening fades or trap setups flagged right now.</td></tr>';
+                }} else {{
+                    avTbody.innerHTML = avoid.map(a => {{
+                        const chgTxt = a.day_chg !== null && a.day_chg !== undefined ? `${{a.day_chg >= 0 ? '+' : ''}}${{a.day_chg.toFixed(2)}}%` : '—';
+                        const chgCol = (a.day_chg || 0) >= 0 ? '#10b981' : '#ef4444';
+                        return `
+                        <tr>
+                            <td><span style="color:#fca5a5; background:rgba(239,68,68,0.18); border:1px solid rgba(239,68,68,0.4); padding:2px 8px; border-radius:6px; font-size:11px; font-weight:700;">🚫 ${{a.tag}}</span></td>
+                            <td style="font-weight:bold; color:#fff;">${{a.sym}}</td>
+                            <td>₹${{a.px !== null ? a.px.toFixed(2) : '—'}} (<span style="color:${{chgCol}}; font-weight:600;">${{chgTxt}}</span>)</td>
+                            <td style="font-size:12px; color:#cbd5e1;">${{a.reason}}</td>
+                        </tr>`;
+                    }}).join('');
+                }}
+            }}
+        }}
+
         loadConfig();
         fetchSystemConfigAndInit();
         setTimeout(() => {{
@@ -5678,13 +6332,18 @@ def generate_dashboard(symbols):
             applyBuildupFilters();
             initEdgeScanner();
             initSniperTab();
-            const savedTab = localStorage.getItem('activeTab') || 'dashboard';
+            renderGoldTab();
+            if (typeof filterActionScanner === 'function') filterActionScanner();
+            const savedTab = localStorage.getItem('activeTab') || 'gold';
             switchTab(savedTab);
         }}, 0);
     </script>
     <div id="raw-alerts-json" style="display:none;">{alerts_json_str}</div>
     <div id="edge-alerts-json" style="display:none;">{edge_alerts_json_str}</div>
     <div id="sniper-data-json" style="display:none;">{sniper_payload_json_str}</div>
+    <div id="edge-meta-json" style="display:none;">{edge_meta_json_str}</div>
+    <div id="gold-data-json" style="display:none;">{gold_payload_json_str}</div>
+    <div id="algo70-data-json" style="display:none;">{algo70_json_str}</div>
 </body>
 </html>
 """
