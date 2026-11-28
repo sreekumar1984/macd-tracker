@@ -58,8 +58,11 @@ def _load_bucket_meta() -> Dict[str, Dict[str, str]]:
 _RULE_TOKENS_ORDER = (
     "p_uw", "p_body", "p_ret3", "p_ret1", "p_cmf5", "p_cmf20", "p_obv_z20", "p_vr10",
     "p_bbw", "p_z_ema20", "p_rng_atr", "p_lw", "p_rsi14", "p_n_rsi14", "p_macd_hist",
-    "p_consec_dn", "p_oi_5d", "p_h20_rat", "p_inside", "gap_pct", "b0_pos", "b0_vp",
-    "b0_ret", "b0_vwap_d", "b01_pos", "b1_vwap_d", "n_b0_ret",
+    "p_consec_dn", "p_oi_5d", "p_h20_rat", "p_inside", "gap_pct",
+    "b0_pos", "b0_uw", "b0_vp", "b0_ret", "b0_vwap_d", "b0_vol",
+    "b1_pos", "b1_vp", "b1_ret", "b1_vwap_d", "b1_vol", "b1_lo", "b0_close",
+    "b2_pos", "b2_vwap_d", "b2_vol", "b2_vwap_res_touch",
+    "vwap_slope_01", "vwap_slope_02", "b01_pos", "n_b0_ret",
 )
 
 
@@ -74,12 +77,17 @@ def _format_triggered_vals(rule_text: str, row_map: Dict[str, Any]) -> str:
             continue
         if isinstance(val, (bool, np.bool_)):
             parts.append(f"{tok}={bool(val)}")
-        elif tok in ("p_vr10", "b0_vp"):
+        elif tok in ("p_vr10", "b0_vp", "b1_vp"):
             parts.append(f"{tok}={float(val):.0f}%")
         elif tok == "p_consec_dn":
             parts.append(f"{tok}={int(val)}")
         else:
-            parts.append(f"{tok}={float(val):+.2f}" if tok in ("p_body", "p_cmf5", "p_cmf20", "p_obv_z20", "p_z_ema20", "p_ret1", "p_ret3", "p_oi_5d", "gap_pct", "b0_ret", "n_b0_ret") else f"{tok}={float(val):.2f}")
+            signed_toks = (
+                "p_body", "p_cmf5", "p_cmf20", "p_obv_z20", "p_z_ema20", "p_ret1", "p_ret3",
+                "p_oi_5d", "gap_pct", "b0_ret", "b1_ret", "b0_vwap_d", "b1_vwap_d", "b2_vwap_d",
+                "vwap_slope_01", "vwap_slope_02", "n_b0_ret",
+            )
+            parts.append(f"{tok}={float(val):+.2f}" if tok in signed_toks else f"{tok}={float(val):.2f}")
     return " | ".join(parts[:4]) if parts else "Condition Met"
 
 
@@ -94,6 +102,7 @@ def _assess_multi_skill_action(
     live_oi: Optional[float],
     oos_pf: Optional[float],
     st60_pf: float,
+    vol_is_tod: bool = False,
 ) -> Dict[str, Any]:
     """Synthesize concrete trading action from fno-algo-decoder + oi-intraday-monitor + volume-dryup-scanner."""
     # 1. OI Intraday Monitor thresholds (exact rules from oi-intraday-monitor/SKILL.md)
@@ -114,18 +123,19 @@ def _assess_multi_skill_action(
         else:
             oi_tag = f"⚪ OI Flat ({live_oi:+.1f}%)"
 
-    # 2. Volume Dry-up Scanner thresholds (< 50% of 10d avg + tight range < 1.5%) vs Surge >= 110%
+    # 2. Volume Dry-up Scanner / 20D Same-Time-of-Day (TOD) Volume (< 50% + tight coil vs Surge >= 110%)
     vol_tag, vol_confirms = "Vol: Normal", False
     if vol_ratio is not None and not np.isnan(vol_ratio):
+        v_pfx = "TOD " if vol_is_tod else ""
         if vol_ratio < 50.0:
             coil_note = " + Tight Coil" if (rng_pct is not None and rng_pct < 1.5) else ""
-            vol_tag = f"🟡 Dry-up {vol_ratio:.0f}%{coil_note}"
+            vol_tag = f"🟡 {v_pfx}Dry-up {vol_ratio:.0f}%{coil_note}"
             vol_confirms = arch.bucket in ("BUCKET_C_COIL_BLEED", "BUCKET_D_MOMENTUM_BREAKOUT")
         elif vol_ratio >= 110.0:
-            vol_tag = f"⚡ Vol Surge {vol_ratio:.0f}%"
+            vol_tag = f"⚡ {v_pfx}Vol Surge {vol_ratio:.0f}%"
             vol_confirms = arch.bucket in ("BUCKET_A_SHAKEOUT_ACCUMULATION", "BUCKET_D_MOMENTUM_BREAKOUT", "BUCKET_B_DISTRIBUTION_TRAP")
         else:
-            vol_tag = f"Vol {vol_ratio:.0f}% 10D"
+            vol_tag = f"{v_pfx}Vol {vol_ratio:.0f}%" if vol_is_tod else f"Vol {vol_ratio:.0f}% 10D"
 
     eff_pf = oos_pf if oos_pf is not None else st60_pf
     strike = "ATM or 0.60Δ ITM" if eff_pf >= 2.0 else "0.65–0.70Δ ITM"
@@ -154,8 +164,27 @@ def _assess_multi_skill_action(
 
 def _arch_is_pure_premarket(rule_text: str) -> bool:
     """True when an archetype needs zero intraday opening bar confirmation."""
-    intra_tokens = ("gap_pct", "b0_pos", "b0_vp", "b0_ret", "b0_vwap_d", "b01_pos", "b1_vwap_d", "n_b0_ret")
+    intra_tokens = (
+        "gap_pct", "b0_pos", "b0_uw", "b0_vp", "b0_ret", "b0_vwap_d", "b0_vol", "b0_close",
+        "b1_pos", "b1_vp", "b1_ret", "b1_vwap_d", "b1_vol", "b1_lo", "b01_pos",
+        "b2_pos", "b2_vwap_d", "b2_vol", "b2_vwap_res_touch", "vwap_slope_01", "vwap_slope_02", "n_b0_ret",
+    )
     return not any(tok in rule_text for tok in intra_tokens)
+
+
+def _floor_15m_slot(hhmm: str) -> str:
+    """Map an HH:MM timestamp to its regular NSE 15m slot ('09:15'..'15:15')."""
+    try:
+        hh, mm = int(hhmm[:2]), int(hhmm[3:5])
+        mins = hh * 60 + mm
+        # Outside market hours (e.g. 00:26 post-midnight or >15:30 EOD), TradingView reports full-day volume.
+        if mins < 9 * 60 + 15 or mins > 15 * 60 + 30:
+            return "15:15"
+        mins = min(mins, 15 * 60 + 15)
+        slot_m = ((mins - 15) // 15) * 15 + 15
+        return f"{slot_m // 60:02d}:{slot_m % 60:02d}"
+    except Exception:
+        return "15:15"
 
 
 def _arch_intra_tokens(rule_text: str) -> bool:
@@ -303,6 +332,7 @@ def _build_baseline_cache(stock_syms: List[str], df15: pd.DataFrame, df1d: pd.Da
         d15_loc = d15.copy()
         idx_ist = d15_loc.index.tz_convert("Asia/Kolkata") if d15_loc.index.tz is not None else d15_loc.index
         d15_loc["date"] = idx_ist.strftime("%Y-%m-%d")
+        d15_loc["hhmm"] = idx_ist.strftime("%H:%M")
         day_groups = {dt_s: g.reset_index(drop=True) for dt_s, g in d15_loc.groupby("date")}
         if d1["date"].iloc[-1] > latest_1d_date:
             latest_1d_date = str(d1["date"].iloc[-1])
@@ -400,29 +430,67 @@ def _build_baseline_cache(stock_syms: List[str], df15: pd.DataFrame, df1d: pd.Da
 
         b0_rows = []
         b0_vols = []
-        for dt_s in sorted(day_groups.keys()):
+        b1_vols = []
+        tod_cumvol_hist: Dict[str, List[float]] = {}
+        tod_cumvol_med20_prev: Dict[str, float] = {}
+        sorted_dts = sorted(day_groups.keys())
+        for idx_dt, dt_s in enumerate(sorted_dts):
             g = day_groups[dt_s]
-            if len(g) < 2:
+            if len(g) < 3:
                 continue
-            b0 = g.iloc[0]
-            b1 = g.iloc[1]
+            if idx_dt == len(sorted_dts) - 1:
+                tod_cumvol_med20_prev = {
+                    slot: float(np.median(vals[-20:])) for slot, vals in tod_cumvol_hist.items() if len(vals) >= 5
+                }
+            cum_v = g["Volume"].cumsum()
+            for r_i in range(len(g)):
+                slot = str(g.iloc[r_i]["hhmm"])
+                tod_cumvol_hist.setdefault(slot, []).append(float(cum_v.iloc[r_i]))
+
+            b0, b1, b2 = g.iloc[0], g.iloc[1], g.iloc[2]
             v0 = float(b0["Volume"])
+            v1 = float(b1["Volume"])
+            v2 = float(b2["Volume"])
             med_v = float(np.median(b0_vols[-20:])) if len(b0_vols) >= 10 else float("nan")
+            med_v1 = float(np.median(b1_vols[-20:])) if len(b1_vols) >= 10 else float("nan")
             b0_vols.append(v0)
+            b1_vols.append(v1)
             vp = (v0 / med_v * 100.0) if (not np.isnan(med_v) and med_v > 0) else float("nan")
+            vp1 = (v1 / med_v1 * 100.0) if (not np.isnan(med_v1) and med_v1 > 0) else float("nan")
             hi0, lo0, op0, cl0 = float(b0["High"]), float(b0["Low"]), float(b0["Open"]), float(b0["Close"])
-            b0_pos = (cl0 - lo0) / max(hi0 - lo0, 1e-6)
+            rng0 = max(hi0 - lo0, 1e-6)
+            b0_pos = (cl0 - lo0) / rng0
+            b0_uw = (hi0 - max(op0, cl0)) / rng0
             b0_ret = (cl0 - op0) / op0 * 100.0 if op0 > 0 else float("nan")
             tp0 = (hi0 + lo0 + cl0) / 3.0
             b0_vwap_d = (cl0 - tp0) / tp0 * 100.0 if tp0 > 0 else 0.0
-            hi1, lo1, cl1 = float(b1["High"]), float(b1["Low"]), float(b1["Close"])
+
+            hi1, lo1, op1, cl1 = float(b1["High"]), float(b1["Low"]), float(b1["Open"]), float(b1["Close"])
+            b1_pos = (cl1 - lo1) / max(hi1 - lo1, 1e-6)
+            b1_ret = (cl1 - op1) / op1 * 100.0 if op1 > 0 else float("nan")
             b01_pos = (cl1 - min(lo0, lo1)) / max(max(hi0, hi1) - min(lo0, lo1), 1e-6)
-            tp1 = (tp0 * v0 + ((hi1 + lo1 + cl1) / 3.0) * float(b1["Volume"])) / max(v0 + float(b1["Volume"]), 1e-6)
+            tp1 = (tp0 * v0 + ((hi1 + lo1 + cl1) / 3.0) * v1) / max(v0 + v1, 1e-6)
             b1_vwap_d = (cl1 - tp1) / tp1 * 100.0 if tp1 > 0 else 0.0
+
+            hi2, lo2, cl2 = float(b2["High"]), float(b2["Low"]), float(b2["Close"])
+            b2_pos = (cl2 - lo2) / max(hi2 - lo2, 1e-6)
+            tp2 = (tp1 * (v0 + v1) + ((hi2 + lo2 + cl2) / 3.0) * v2) / max(v0 + v1 + v2, 1e-6)
+            b2_vwap_d = (cl2 - tp2) / tp2 * 100.0 if tp2 > 0 else 0.0
+            vwap_slope_01 = (tp1 - tp0) / tp0 * 100.0 if tp0 > 0 else 0.0
+            vwap_slope_02 = (tp2 - tp0) / tp0 * 100.0 if tp0 > 0 else 0.0
+            b2_vwap_res_touch = bool(hi2 >= tp2 * 0.998)
+
             b0_rows.append({
-                "date": dt_s, "b0_open": op0, "b0_pos": b0_pos, "b0_ret": b0_ret,
-                "b0_vp": vp, "b0_vwap_d": b0_vwap_d, "b01_pos": b01_pos, "b1_vwap_d": b1_vwap_d,
+                "date": dt_s, "b0_open": op0, "b0_close": cl0, "b0_pos": b0_pos, "b0_uw": b0_uw,
+                "b0_ret": b0_ret, "b0_vp": vp, "b0_vol": v0, "b0_vwap_d": b0_vwap_d,
+                "b1_pos": b1_pos, "b1_ret": b1_ret, "b1_vp": vp1, "b1_vol": v1, "b1_lo": lo1,
+                "b01_pos": b01_pos, "b1_vwap_d": b1_vwap_d,
+                "b2_pos": b2_pos, "b2_vol": v2, "b2_vwap_d": b2_vwap_d, "b2_vwap_res_touch": b2_vwap_res_touch,
+                "vwap_slope_01": vwap_slope_01, "vwap_slope_02": vwap_slope_02,
             })
+        tod_cumvol_med20_latest = {
+            slot: float(np.median(vals[-20:])) for slot, vals in tod_cumvol_hist.items() if len(vals) >= 5
+        }
         if not b0_rows:
             continue
         sess = feat.merge(pd.DataFrame(b0_rows), on="date", how="inner")
@@ -453,8 +521,12 @@ def _build_baseline_cache(stock_syms: List[str], df15: pd.DataFrame, df1d: pd.Da
             "p_inside": bool(inside_s.iloc[-1]),
             "p_oi_5d": cur_oi5d,
             "p_n_rsi14": nifty_rsi_fallback,
-            "gap_pct": np.nan, "b0_pos": np.nan, "b0_vp": np.nan, "b0_ret": np.nan,
-            "b0_vwap_d": np.nan, "b01_pos": np.nan, "b1_vwap_d": np.nan, "n_b0_ret": np.nan,
+            "gap_pct": np.nan, "b0_close": np.nan, "b0_pos": np.nan, "b0_uw": np.nan, "b0_vp": np.nan,
+            "b0_ret": np.nan, "b0_vol": np.nan, "b0_vwap_d": np.nan,
+            "b1_pos": np.nan, "b1_ret": np.nan, "b1_vp": np.nan, "b1_vol": np.nan, "b1_lo": np.nan,
+            "b01_pos": np.nan, "b1_vwap_d": np.nan,
+            "b2_pos": np.nan, "b2_vol": np.nan, "b2_vwap_d": np.nan, "b2_vwap_res_touch": False,
+            "vwap_slope_01": np.nan, "vwap_slope_02": np.nan, "n_b0_ret": np.nan,
         }])
 
         # Precompute 60d stats for every archetype that triggered in sess (super fast)
@@ -487,6 +559,8 @@ def _build_baseline_cache(stock_syms: List[str], df15: pd.DataFrame, df1d: pd.Da
             "last_1d": str(d1["date"].iloc[-1]),
             "last_15m": max(day_groups.keys()) if day_groups else "",
             "b0_med20": float(np.median(b0_vols[-20:])) if len(b0_vols) >= 10 else np.nan,
+            "tod_cumvol_med20_prev": tod_cumvol_med20_prev,
+            "tod_cumvol_med20_latest": tod_cumvol_med20_latest,
         })
 
     return {
@@ -580,13 +654,23 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
         next_row_map = next_row.iloc[0].to_dict()
 
         live_vol, live_avgv = live_inf.get("vol"), live_inf.get("avgv")
-        if live_vol and live_avgv and live_avgv > 0:
-            cur_vr = float(live_vol) / float(live_avgv) * 100.0
-        else:
-            vr_obj = vol_ratios_cache.get(f"NSE:{csym}", {})
-            cur_vr = entry.get("cur_vr10")
-            if (cur_vr is None or np.isnan(cur_vr)) and isinstance(vr_obj, dict) and vr_obj.get("ratio_15m") is not None:
-                cur_vr = float(vr_obj["ratio_15m"])
+        vol_is_tod = False
+        cur_vr = None
+        if live_vol and live_hhmm and live_date >= entry.get("last_15m", "") and "09:15" <= live_hhmm <= "15:30":
+            slot = _floor_15m_slot(live_hhmm)
+            tod_map = entry["tod_cumvol_med20_prev"] if live_date == entry.get("last_15m", "") else entry["tod_cumvol_med20_latest"]
+            tod_med = tod_map.get(slot)
+            if tod_med and tod_med > 0:
+                cur_vr = float(live_vol) / float(tod_med) * 100.0
+                vol_is_tod = True
+        if cur_vr is None:
+            if live_vol and live_avgv and live_avgv > 0:
+                cur_vr = float(live_vol) / float(live_avgv) * 100.0
+            else:
+                vr_obj = vol_ratios_cache.get(f"NSE:{csym}", {})
+                cur_vr = entry.get("cur_vr10")
+                if (cur_vr is None or np.isnan(cur_vr)) and isinstance(vr_obj, dict) and vr_obj.get("ratio_15m") is not None:
+                    cur_vr = float(vr_obj["ratio_15m"])
 
         for arch in ARCHETYPES:
             d_dir = "CE" if arch.direction == "LONG" else "PE"
@@ -619,7 +703,8 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
                 continue
 
             # Exact Entry, SL ₹, Target ₹, Live P&L%
-            win_str = ["09:15", "09:30", "09:45", "10:00"][arch.entry_bar]
+            win_slots = ("09:15", "09:30", "09:45", "10:00", "10:15", "10:30")
+            win_str = win_slots[arch.entry_bar] if arch.entry_bar < len(win_slots) else f"Bar{arch.entry_bar}"
             ref_px = live_px
             today_pnl_pct = None
             if today_active:
@@ -651,6 +736,7 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
                 live_chg if live_date == today_dt else None,
                 live_oi if live_date == today_dt else None,
                 dos_oos_pf, float(st60["pf"]),
+                vol_is_tod=vol_is_tod,
             )
             items.append({
                 "symbol": csym,
@@ -831,11 +917,11 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
             <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:12px; font-size:12px; color:#cbd5e1; line-height:1.55;">
                 <div>
                     <strong style="color:#34d399;">1. fno-algo-decoder ({arch_cnt} Archetypes / Buckets A–E):</strong><br>
-                    Tests every F&amp;O stock continuously against all <strong>{arch_cnt} archetypes</strong> (`S1–S19`, `L1–L9`, `M1–M4`, `MR1–MR6`) validated on 740d IS vs Blind OOS + `0.15%` stress cost (`{track_cnt}` 3Y tracks). Shows live feature values (`Match:`) that fulfilled the rule.
+                    Tests every F&amp;O stock continuously against all <strong>{arch_cnt} archetypes</strong> (`S1–S19`, `L1–L9`, `M1–M4`, `MR1–MR6`, `A3/A5`, `C6/C9`) validated on 740d IS vs Blind OOS + `0.15%` stress cost (`{track_cnt}` 3Y tracks). Shows live feature values (`Match:`) that fulfilled the rule.
                 </div>
                 <div>
                     <strong style="color:#60a5fa;">2. oi-intraday-monitor &amp; volume-dryup-scanner:</strong><br>
-                    Pairs each signal with live <strong>OI Buildup/Covering</strong> (`OI &gt; +1.5%` confirms CE/PE direction; counter-OI warns half size) and <strong>10D Volume Dry-up (&lt;50%)</strong> / <strong>High-Vol Surge (&ge;110%)</strong> to tag `✅ SKILL CONFIRMED` setups.
+                    Pairs each signal with live <strong>OI Buildup/Covering</strong> (`OI &gt; +1.5%` confirms CE/PE direction; counter-OI warns half size) and <strong>20D Time-of-Day Relative Volume / 10D Dry-up (&lt;50%)</strong> / <strong>High-Vol Surge (&ge;110%)</strong> to tag `✅ SKILL CONFIRMED` setups.
                 </div>
                 <div>
                     <strong style="color:#fbbf24;">3. Exact Execution Protocol:</strong><br>
