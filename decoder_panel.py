@@ -778,6 +778,7 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
 
     items.sort(key=lambda x: (
         0 if x["proven70"] else 1,
+        -float(x["st60_pwr"]),
         0 if x["action_mode"] == "ACTIVE_TODAY" else 1,
         0 if x["is_3y"] else 1,
         -float(x["dos_pwr"] if x["dos_pwr"] is not None else x["st60_pwr"]),
