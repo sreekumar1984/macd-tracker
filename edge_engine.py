@@ -373,7 +373,18 @@ def load_or_refresh_yf_cache(watchlist, force_refresh: bool = False):
             cached = None
 
     ttl = 600 if _is_market_hours_now() else 6 * 3600
-    if not force_refresh and cached is not None and cache_age_sec < ttl:
+    eod_stale = False
+    if cached is not None and cached.get("updated_at"):
+        now_dt = datetime.datetime.now()
+        upd_dt = datetime.datetime.fromtimestamp(float(cached["updated_at"]))
+        if (
+            now_dt.weekday() < 5
+            and (now_dt.hour > 15 or (now_dt.hour == 15 and now_dt.minute >= 32))
+            and upd_dt.date() == now_dt.date()
+            and (upd_dt.hour < 15 or (upd_dt.hour == 15 and upd_dt.minute < 31))
+        ):
+            eod_stale = True
+    if not force_refresh and not eod_stale and cached is not None and cache_age_sec < ttl:
         return cached.get("df15"), cached.get("df1d")
 
     stock_syms = [s for s in watchlist if _clean_sym(s) not in EXCLUDED_INDICES]

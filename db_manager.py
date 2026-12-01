@@ -142,6 +142,8 @@ def init_db():
         )
     """)
 
+    ensure_algo70_table(conn)
+
     # Run automatic database migrations
     cursor.execute("PRAGMA table_info(macd_records)")
     columns = [col[1] for col in cursor.fetchall()]
@@ -346,6 +348,112 @@ def upsert_edge_outcomes(records, conn=None):
     conn.commit()
     if owns_conn:
         conn.close()
+
+
+def ensure_algo70_table(conn):
+    """Create the algo70_outcomes table and index if they do not exist yet."""
+    cursor = conn.cursor()
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS algo70_outcomes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            pred_key TEXT NOT NULL UNIQUE,
+            signal_date TEXT NOT NULL,
+            trade_date TEXT,
+            action_mode TEXT NOT NULL,
+            symbol TEXT NOT NULL,
+            archetype TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            window TEXT NOT NULL,
+            entry_bar INTEGER NOT NULL,
+            sl_atr_mult REAL NOT NULL,
+            tp_pct REAL,
+            atr_pct REAL,
+            entry_px REAL,
+            sl_px REAL,
+            p1_px REAL,
+            tp_px REAL,
+            exit_px REAL,
+            net_ret REAL,
+            raw_ret REAL,
+            mfe_pct REAL,
+            mae_pct REAL,
+            eod_status TEXT NOT NULL,
+            eod_succeeded INTEGER,
+            eod_detail TEXT,
+            st60_pwr REAL,
+            dos_pwr REAL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_algo70_outcomes_date ON algo70_outcomes (trade_date, symbol)")
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_algo70_outcomes_sig ON algo70_outcomes (signal_date, action_mode)")
+
+
+def upsert_algo70_outcomes(records, conn=None):
+    """Idempotently persist 70%+ Institutional Futures predictions and EOD outcomes."""
+    if not records:
+        return
+    owns_conn = conn is None
+    if owns_conn:
+        conn = sqlite3.connect(DB_PATH)
+    ensure_algo70_table(conn)
+    cursor = conn.cursor()
+    cursor.executemany("""
+        INSERT INTO algo70_outcomes (
+            pred_key, signal_date, trade_date, action_mode, symbol, archetype,
+            direction, window, entry_bar, sl_atr_mult, tp_pct, atr_pct,
+            entry_px, sl_px, p1_px, tp_px, exit_px, net_ret, raw_ret,
+            mfe_pct, mae_pct, eod_status, eod_succeeded, eod_detail,
+            st60_pwr, dos_pwr, updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(pred_key) DO UPDATE SET
+            trade_date = CASE
+                WHEN excluded.trade_date IS NOT NULL AND excluded.trade_date != '' THEN excluded.trade_date
+                ELSE algo70_outcomes.trade_date
+            END,
+            atr_pct = COALESCE(excluded.atr_pct, algo70_outcomes.atr_pct),
+            entry_px = COALESCE(excluded.entry_px, algo70_outcomes.entry_px),
+            sl_px = COALESCE(excluded.sl_px, algo70_outcomes.sl_px),
+            p1_px = COALESCE(excluded.p1_px, algo70_outcomes.p1_px),
+            tp_px = COALESCE(excluded.tp_px, algo70_outcomes.tp_px),
+            exit_px = COALESCE(excluded.exit_px, algo70_outcomes.exit_px),
+            net_ret = COALESCE(excluded.net_ret, algo70_outcomes.net_ret),
+            raw_ret = COALESCE(excluded.raw_ret, algo70_outcomes.raw_ret),
+            mfe_pct = COALESCE(excluded.mfe_pct, algo70_outcomes.mfe_pct),
+            mae_pct = COALESCE(excluded.mae_pct, algo70_outcomes.mae_pct),
+            eod_status = excluded.eod_status,
+            eod_succeeded = excluded.eod_succeeded,
+            eod_detail = excluded.eod_detail,
+            st60_pwr = COALESCE(excluded.st60_pwr, algo70_outcomes.st60_pwr),
+            dos_pwr = COALESCE(excluded.dos_pwr, algo70_outcomes.dos_pwr),
+            updated_at = excluded.updated_at
+    """, records)
+    conn.commit()
+    if owns_conn:
+        conn.close()
+
+
+def fetch_unresolved_armed_algo70(before_date: str, conn=None):
+    """Fetch prior ARMED_NEXT predictions waiting for next-session EOD validation."""
+    owns_conn = conn is None
+    if owns_conn:
+        conn = sqlite3.connect(DB_PATH)
+    ensure_algo70_table(conn)
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT pred_key, signal_date, trade_date, symbol, archetype, direction,
+               window, entry_bar, sl_atr_mult, tp_pct, st60_pwr, dos_pwr
+        FROM algo70_outcomes
+        WHERE action_mode = 'ARMED_NEXT'
+          AND signal_date < ?
+          AND (eod_succeeded IS NULL OR trade_date = ?)
+    """, (before_date, before_date))
+    rows = cursor.fetchall()
+    if owns_conn:
+        conn.close()
+    return rows
+
 
 if __name__ == "__main__":
     init_db()

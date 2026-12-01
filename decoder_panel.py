@@ -12,8 +12,10 @@ import html
 import json
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -196,6 +198,236 @@ def _arch_intra_tokens(rule_text: str) -> bool:
     return not any(tok in rule_text for tok in daily_tokens)
 
 
+def _simulate_trade_day(
+    g: Optional[pd.DataFrame],
+    eb: int,
+    is_long: bool,
+    atr_pct: float,
+    sl_mult: float,
+    tp_pct: Optional[float],
+    live_px: Optional[float] = None,
+    live_hhmm: str = "",
+    include_live_tick: bool = False,
+) -> Optional[Dict[str, Any]]:
+    """Simulate a single day's 15m session (SL-first, Base + 50% Partial@+1%+BE)."""
+    if g is None or len(g) <= eb or atr_pct is None or np.isnan(atr_pct) or atr_pct <= 0:
+        return None
+    opens = g["Open"].to_numpy()
+    highs = g["High"].to_numpy()
+    lows = g["Low"].to_numpy()
+    closes = g["Close"].to_numpy()
+    hhmms = g["hhmm"].to_numpy()
+
+    e = float(opens[eb])
+    if e <= 0:
+        return None
+
+    sl = e * (1.0 - sl_mult * atr_pct / 100.0) if is_long else e * (1.0 + sl_mult * atr_pct / 100.0)
+    tp = (e * (1.0 + tp_pct / 100.0) if is_long else e * (1.0 - tp_pct / 100.0)) if tp_pct else None
+    p_tp = e * (1.01 if is_long else 0.99)
+    n_bars = len(opens)
+    last_close = float(closes[-1])
+    last_bar_hhmm = str(hhmms[-1])
+
+    ex = last_close
+    for j in range(eb, n_bars):
+        hi, lo = float(highs[j]), float(lows[j])
+        if is_long:
+            if lo <= sl:
+                ex = sl
+                break
+            if tp and hi >= tp:
+                ex = tp
+                break
+        else:
+            if hi >= sl:
+                ex = sl
+                break
+            if tp and lo <= tp:
+                ex = tp
+                break
+    raw_base = (ex - e) / e * 100.0 if is_long else (e - ex) / e * 100.0
+    base_net = raw_base - 0.08
+
+    booked, sl_p, ex_p = False, sl, last_close
+    outcome_code, outcome_time = "EOD", last_bar_hhmm
+    mfe_pct, mae_pct = 0.0, 0.0
+    for j in range(eb, n_bars):
+        hi, lo = float(highs[j]), float(lows[j])
+        if is_long:
+            up_r = (hi - e) / e * 100.0
+            dn_r = (lo - e) / e * 100.0
+            if up_r > mfe_pct:
+                mfe_pct = up_r
+            if dn_r < mae_pct:
+                mae_pct = dn_r
+            if lo <= sl_p:
+                ex_p = sl_p
+                outcome_code = "BE_STOP" if booked else "SL_HIT"
+                outcome_time = str(hhmms[j])
+                break
+            if not booked and hi >= p_tp:
+                booked = True
+                sl_p = max(sl_p, e * 1.0005)
+            if tp and hi >= tp:
+                ex_p = tp
+                outcome_code = "TP_HIT"
+                outcome_time = str(hhmms[j])
+                break
+        else:
+            up_r = (e - lo) / e * 100.0
+            dn_r = (e - hi) / e * 100.0
+            if up_r > mfe_pct:
+                mfe_pct = up_r
+            if dn_r < mae_pct:
+                mae_pct = dn_r
+            if hi >= sl_p:
+                ex_p = sl_p
+                outcome_code = "BE_STOP" if booked else "SL_HIT"
+                outcome_time = str(hhmms[j])
+                break
+            if not booked and lo <= p_tp:
+                booked = True
+                sl_p = min(sl_p, e * 0.9995)
+            if tp and lo <= tp:
+                ex_p = tp
+                outcome_code = "TP_HIT"
+                outcome_time = str(hhmms[j])
+                break
+
+    if include_live_tick and outcome_code == "EOD" and live_px is not None and live_px > 0 and live_hhmm > last_bar_hhmm:
+        live_ret = (live_px - e) / e * 100.0 if is_long else (e - live_px) / e * 100.0
+        mfe_pct = max(mfe_pct, live_ret)
+        mae_pct = min(mae_pct, live_ret)
+        if is_long:
+            if live_px <= sl_p:
+                ex_p, outcome_code, outcome_time = sl_p, ("BE_STOP" if booked else "SL_HIT"), live_hhmm
+            else:
+                if not booked and live_px >= p_tp:
+                    booked = True
+                    sl_p = max(sl_p, e * 1.0005)
+                if tp and live_px >= tp:
+                    ex_p, outcome_code, outcome_time = tp, "TP_HIT", live_hhmm
+                else:
+                    ex_p, outcome_time = live_px, live_hhmm
+        else:
+            if live_px >= sl_p:
+                ex_p, outcome_code, outcome_time = sl_p, ("BE_STOP" if booked else "SL_HIT"), live_hhmm
+            else:
+                if not booked and live_px <= p_tp:
+                    booked = True
+                    sl_p = min(sl_p, e * 0.9995)
+                if tp and live_px <= tp:
+                    ex_p, outcome_code, outcome_time = tp, "TP_HIT", live_hhmm
+                else:
+                    ex_p, outcome_time = live_px, live_hhmm
+
+    raw_rem = (ex_p - e) / e * 100.0 if is_long else (e - ex_p) / e * 100.0
+    raw_p = (0.5 * 1.0 + 0.5 * raw_rem) if booked else raw_rem
+    part_net = raw_p - 0.08
+    return {
+        "entry_px": e,
+        "sl_px": sl,
+        "p1_px": p_tp,
+        "tp_px": tp,
+        "exit_px": ex_p,
+        "base_net": base_net,
+        "part_net": part_net,
+        "raw_net": raw_p,
+        "booked_p1": booked,
+        "outcome_code": outcome_code,
+        "outcome_time": outcome_time,
+        "mfe_pct": mfe_pct,
+        "mae_pct": mae_pct,
+        "last_bar_hhmm": last_bar_hhmm,
+    }
+
+
+def _evaluate_eod_status(
+    action_mode: str,
+    win_str: str,
+    sim: Optional[Dict[str, Any]],
+    today_dt: str,
+    now_ist: datetime,
+) -> Dict[str, Any]:
+    """Classify prediction into succeeded (✅), failed (❌), or pending/live (⏳)."""
+    if action_mode != "ACTIVE_TODAY":
+        return {
+            "eod_status": "PENDING_OPEN",
+            "eod_succeeded": None,
+            "eod_mark": "⏳",
+            "eod_label": "⏳ Next Open",
+            "eod_detail": f"Armed for next open @ {win_str}",
+            "eod_net_ret": None,
+            "eod_exit_px": None,
+            "eod_exit_time": None,
+            "eod_mfe": None,
+            "eod_mae": None,
+        }
+    if sim is None:
+        return {
+            "eod_status": "WAITING_ENTRY",
+            "eod_succeeded": None,
+            "eod_mark": "⏳",
+            "eod_label": f"⏳ Wait {win_str}",
+            "eod_detail": f"Waiting for {win_str} entry bar",
+            "eod_net_ret": None,
+            "eod_exit_px": None,
+            "eod_exit_time": None,
+            "eod_mfe": None,
+            "eod_mae": None,
+        }
+
+    cur_dt = now_ist.strftime("%Y-%m-%d")
+    cur_hhmm = now_ist.strftime("%H:%M")
+    session_closed = (
+        sim["last_bar_hhmm"] >= "15:15"
+        or today_dt < cur_dt
+        or (today_dt == cur_dt and cur_hhmm >= "15:30")
+    )
+    oc = sim["outcome_code"]
+    pnet = round(float(sim["part_net"]), 2)
+    mfe = round(float(sim["mfe_pct"]), 2)
+    mae = round(float(sim["mae_pct"]), 2)
+    ex_t = sim["outcome_time"]
+
+    if oc == "TP_HIT":
+        st, ok, mk, lbl = "WIN_TP", True, "✅", f"✅ TP Hit ({pnet:+.2f}%)"
+        det = f"Target hit @ {ex_t} | Peak {mfe:+.2f}%"
+    elif oc == "BE_STOP":
+        st, ok, mk, lbl = "WIN_PARTIAL_BE", True, "✅", f"✅ 50%@+1%+BE ({pnet:+.2f}%)"
+        det = f"Booked 50% @ +1%, BE stop @ {ex_t}"
+    elif oc == "SL_HIT":
+        st, ok, mk, lbl = "LOSS_SL", False, "❌", f"❌ SL Hit ({pnet:+.2f}%)"
+        det = f"Stopped out @ {ex_t} | DD {mae:+.2f}%"
+    elif session_closed:
+        if sim["part_net"] > 0:
+            st, ok, mk, lbl = "WIN_EOD", True, "✅", f"✅ EOD Win ({pnet:+.2f}%)"
+        else:
+            st, ok, mk, lbl = "LOSS_EOD", False, "❌", f"❌ EOD Fail ({pnet:+.2f}%)"
+        pfx = "50%@+1% + " if sim["booked_p1"] else ""
+        det = f"{pfx}EOD @ {ex_t} | Peak {mfe:+.2f}% / DD {mae:+.2f}%"
+    elif sim["booked_p1"]:
+        st, ok, mk, lbl = "LIVE_LOCKED", True, "✅", f"✅ +1% Locked ({pnet:+.2f}%)"
+        det = f"50% @ +1% booked, SL at cost | Peak {mfe:+.2f}%"
+    else:
+        st, ok, mk, lbl = "LIVE", None, "⏳", f"⏳ Live ({pnet:+.2f}%)"
+        det = f"Open @ {win_str} | Peak {mfe:+.2f}% / DD {mae:+.2f}%"
+
+    return {
+        "eod_status": st,
+        "eod_succeeded": ok,
+        "eod_mark": mk,
+        "eod_label": lbl,
+        "eod_detail": det,
+        "eod_net_ret": pnet,
+        "eod_exit_px": round(float(sim["exit_px"]), 2),
+        "eod_exit_time": ex_t,
+        "eod_mfe": mfe,
+        "eod_mae": mae,
+    }
+
+
 def _sim_60d_combo(
     feat_df: pd.DataFrame,
     day_groups: Dict[str, pd.DataFrame],
@@ -215,42 +447,11 @@ def _sim_60d_combo(
         g = day_groups[d]
         if len(g) <= eb + 1:
             continue
-        atr_pct = fmap[d]["p_atr_pct"]
-        if pd.isna(atr_pct) or atr_pct <= 0:
+        sim = _simulate_trade_day(g, eb, is_long, fmap[d]["p_atr_pct"], sl_mult, tp_pct)
+        if sim is None:
             continue
-        e = float(g.iloc[eb]["Open"])
-        if e <= 0:
-            continue
-        sl = e * (1.0 - sl_mult * atr_pct / 100.0) if is_long else e * (1.0 + sl_mult * atr_pct / 100.0)
-        tp = (e * (1.0 + tp_pct / 100.0) if is_long else e * (1.0 - tp_pct / 100.0)) if tp_pct else None
-
-        ex = float(g.iloc[-1]["Close"])
-        for j in range(eb, len(g)):
-            hi, lo = float(g.iloc[j]["High"]), float(g.iloc[j]["Low"])
-            if is_long:
-                if lo <= sl: ex = sl; break
-                if tp and hi >= tp: ex = tp; break
-            else:
-                if hi >= sl: ex = sl; break
-                if tp and lo <= tp: ex = tp; break
-        raw = (ex - e) / e * 100.0 if is_long else (e - ex) / e * 100.0
-        pnls_base.append(raw - 0.08)
-
-        booked, sl_p, ex_p = False, sl, float(g.iloc[-1]["Close"])
-        p_tp = e * (1.01 if is_long else 0.99)
-        for j in range(eb, len(g)):
-            hi, lo = float(g.iloc[j]["High"]), float(g.iloc[j]["Low"])
-            if is_long:
-                if lo <= sl_p: ex_p = sl_p; break
-                if not booked and hi >= p_tp: booked = True; sl_p = max(sl_p, e * 1.0005)
-                if tp and hi >= tp: ex_p = tp; break
-            else:
-                if hi >= sl_p: ex_p = sl_p; break
-                if not booked and lo <= p_tp: booked = True; sl_p = min(sl_p, e * 0.9995)
-                if tp and lo <= tp: ex_p = tp; break
-        raw_rem = (ex_p - e) / e * 100.0 if is_long else (e - ex_p) / e * 100.0
-        raw_p = (0.5 * 1.0 + 0.5 * raw_rem) if booked else raw_rem
-        pnls_part.append(raw_p - 0.08)
+        pnls_base.append(sim["base_net"])
+        pnls_part.append(sim["part_net"])
 
     n = len(pnls_base)
     if n == 0:
@@ -636,6 +837,8 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
         except Exception:
             pass
     bucket_meta = _load_bucket_meta()
+    now_ist = datetime.now(ZoneInfo("Asia/Kolkata"))
+    win_slots = ("09:15", "09:30", "09:45", "10:00", "10:15", "10:30")
 
     items: List[Dict[str, Any]] = []
     for entry in per_sym:
@@ -702,23 +905,38 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
             if not proven60:
                 continue
 
-            # Exact Entry, SL ₹, Target ₹, Live P&L%
-            win_slots = ("09:15", "09:30", "09:45", "10:00", "10:15", "10:30")
+            # Exact Entry, SL ₹, Target ₹, Live P&L% + EOD Bar-by-Bar Validation
             win_str = win_slots[arch.entry_bar] if arch.entry_bar < len(win_slots) else f"Bar{arch.entry_bar}"
             ref_px = live_px
             today_pnl_pct = None
+            sim_today = None
+            eval_atr = cur_atr
             if today_active:
                 g_t = day_groups.get(today_dt)
+                sess_atr = today_row_map.get("p_atr_pct")
+                if sess_atr is not None and not pd.isna(sess_atr) and float(sess_atr) > 0:
+                    eval_atr = float(sess_atr)
                 if g_t is not None and len(g_t) > arch.entry_bar:
                     ref_px = float(g_t.iloc[arch.entry_bar]["Open"])
                     exit_px = live_px if (live_date == today_dt and live_inf.get("price")) else float(g_t.iloc[-1]["Close"])
                     today_pnl_pct = ((exit_px - ref_px) / ref_px * 100.0) if d_dir == "CE" else ((ref_px - exit_px) / ref_px * 100.0)
+                    sim_today = _simulate_trade_day(
+                        g_t,
+                        arch.entry_bar,
+                        d_dir == "CE",
+                        eval_atr,
+                        arch.sl_atr_mult,
+                        arch.tp_pct,
+                        live_px=live_px if (live_date == today_dt and live_inf.get("price")) else None,
+                        live_hhmm=live_hhmm if live_date == today_dt else "",
+                        include_live_tick=(live_date == today_dt),
+                    )
 
             sl_px = None
             tp_px = None
             p1_px = None
-            if ref_px and not np.isnan(cur_atr) and cur_atr > 0:
-                sl_pct = cur_atr * arch.sl_atr_mult
+            if ref_px and not np.isnan(eval_atr) and eval_atr > 0:
+                sl_pct = eval_atr * arch.sl_atr_mult
                 if d_dir == "CE":
                     sl_px = ref_px * (1.0 - sl_pct / 100.0)
                     p1_px = ref_px * 1.01
@@ -729,6 +947,7 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
                     tp_px = ref_px * (1.0 - arch.tp_pct / 100.0) if arch.tp_pct else None
 
             action_mode = "ACTIVE_TODAY" if today_active else "ARMED_NEXT"
+            eod_eval = _evaluate_eod_status(action_mode, win_str, sim_today, today_dt, now_ist)
             bkt_info = bucket_meta.get(arch.bucket, {"short": arch.bucket, "color": "#9ca3af"})
             cond_vals = _format_triggered_vals(arch.rule_text, today_row_map if today_active else next_row_map)
             act_meta = _assess_multi_skill_action(
@@ -746,6 +965,9 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
                 "bucket_color": bkt_info["color"],
                 "direction": d_dir,
                 "window": win_str,
+                "entry_bar": arch.entry_bar,
+                "sl_atr_mult": arch.sl_atr_mult,
+                "tp_pct": arch.tp_pct,
                 "rule": arch.rule_text,
                 "cond_vals": cond_vals,
                 "sl_tp": act_meta["exec_plan"],
@@ -757,13 +979,14 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
                 "skill_confirmed": act_meta["skill_confirmed"],
                 "action_mode": action_mode,
                 "today_dt": today_dt,
+                "signal_date": today_dt if today_active else (entry.get("last_1d") or today_dt),
                 "ref_px": round(ref_px, 2) if ref_px else None,
                 "live_px": round(live_px, 2) if live_px else None,
                 "sl_px": round(sl_px, 2) if sl_px else None,
                 "p1_px": round(p1_px, 2) if p1_px else None,
                 "tp_px": round(tp_px, 2) if tp_px else None,
                 "today_pnl": round(today_pnl_pct, 2) if today_pnl_pct is not None else None,
-                "atr_pct": round(cur_atr, 2) if not np.isnan(cur_atr) else None,
+                "atr_pct": round(eval_atr, 2) if not np.isnan(eval_atr) else None,
                 "oi_pct": round(live_oi, 1) if live_oi is not None else None,
                 "st60_n": st60["n"],
                 "st60_wr": st60["wr"],
@@ -774,7 +997,24 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
                 "dos_pwr": dos_pwr,
                 "dos_oos_pf": dos["oos"]["pf"] if dos else None,
                 "dos_hy": f"{dos['hy_pos']}/{dos['hy_tot']}" if dos else None,
+                "eod_status": eod_eval["eod_status"],
+                "eod_succeeded": eod_eval["eod_succeeded"],
+                "eod_mark": eod_eval["eod_mark"],
+                "eod_label": eod_eval["eod_label"],
+                "eod_detail": eod_eval["eod_detail"],
+                "eod_net_ret": eod_eval["eod_net_ret"],
+                "eod_raw_ret": round(float(sim_today["raw_net"]), 2) if sim_today else None,
+                "eod_exit_px": eod_eval["eod_exit_px"],
+                "eod_exit_time": eod_eval["eod_exit_time"],
+                "eod_mfe": eod_eval["eod_mfe"],
+                "eod_mae": eod_eval["eod_mae"],
+                "from_prior_armed": False,
             })
+
+    _persist_and_reconcile_algo70(
+        items, per_sym, bucket_meta, dossier_lookup, live_map,
+        live_date, live_hhmm, base.get("latest_15m", ""), conn, now_ist,
+    )
 
     items.sort(key=lambda x: (
         0 if x["proven70"] else 1,
@@ -795,6 +1035,184 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
         "dossier_tracks": len(dossier_lookup),
         "archetype_count": len(ARCHETYPES),
     }
+
+
+def _persist_and_reconcile_algo70(
+    items: List[Dict[str, Any]],
+    per_sym: List[Dict[str, Any]],
+    bucket_meta: Dict[str, Dict[str, str]],
+    dossier_lookup: Dict[Tuple[str, str], dict],
+    live_map: Dict[str, Dict[str, Any]],
+    live_date: str,
+    live_hhmm: str,
+    latest_15m: str,
+    conn: Any,
+    now_ist: datetime,
+) -> None:
+    """Persist 70%+ predictions in SQLite and EOD-validate prior ARMED_NEXT predictions."""
+    if conn is None:
+        return
+    try:
+        import db_manager
+    except Exception:
+        return
+
+    now_ts = now_ist.strftime("%Y-%m-%d %H:%M:%S")
+    records = []
+    active_keys = set()
+    for x in items:
+        if x["action_mode"] == "ACTIVE_TODAY":
+            active_keys.add((x["symbol"], x["archetype"]))
+        if not x["proven70"]:
+            continue
+        sig_dt = x.get("signal_date") or x["today_dt"]
+        td = x["today_dt"] if x["action_mode"] == "ACTIVE_TODAY" else ""
+        pred_key = f"{sig_dt}|{x['action_mode']}|{x['symbol']}|{x['archetype']}"
+        ok_int = None if x["eod_succeeded"] is None else (1 if x["eod_succeeded"] else 0)
+        records.append((
+            pred_key, sig_dt, td, x["action_mode"], x["symbol"], x["archetype"],
+            x["direction"], x["window"], int(x["entry_bar"]), float(x["sl_atr_mult"]),
+            x["tp_pct"], x["atr_pct"], x["ref_px"], x["sl_px"], x["p1_px"], x["tp_px"],
+            x["eod_exit_px"], x["eod_net_ret"], x["eod_raw_ret"], x["eod_mfe"], x["eod_mae"],
+            x["eod_status"], ok_int, x["eod_detail"], x["st60_pwr"], x["dos_pwr"], now_ts,
+        ))
+    try:
+        db_manager.upsert_algo70_outcomes(records, conn=conn)
+    except Exception:
+        return
+
+    if not latest_15m:
+        return
+
+    entry_by_sym = {e["symbol"]: e for e in per_sym}
+    arch_by_name = {a.name: a for a in ARCHETYPES}
+    try:
+        pending_rows = db_manager.fetch_unresolved_armed_algo70(latest_15m, conn=conn)
+    except Exception:
+        return
+
+    upd_records = []
+    for pred_key, sig_dt, _existing_td, sym, arch_name, d_dir, win_str, eb, sl_mult, tp_pct_val, st60_pwr, dos_pwr in pending_rows:
+        entry = entry_by_sym.get(sym)
+        arch = arch_by_name.get(arch_name)
+        if not entry or not arch:
+            continue
+        future_dts = [d for d in sorted(entry["day_groups"].keys()) if d > sig_dt]
+        if not future_dts:
+            continue
+        next_dt = future_dts[0]
+        g_next = entry["day_groups"][next_dt]
+        if len(g_next) <= int(eb):
+            continue
+
+        sess = entry["sess"]
+        s_match = sess.loc[sess["date"] == next_dt]
+        eval_atr = float(s_match.iloc[0]["p_atr_pct"]) if (not s_match.empty and pd.notna(s_match.iloc[0]["p_atr_pct"])) else entry["cur_atr"]
+        if eval_atr is None or np.isnan(eval_atr) or eval_atr <= 0:
+            continue
+
+        live_inf = live_map.get(sym, {})
+        live_px = live_inf.get("price")
+        sim = _simulate_trade_day(
+            g_next,
+            int(eb),
+            d_dir == "CE",
+            eval_atr,
+            float(sl_mult),
+            tp_pct_val,
+            live_px=live_px if (live_date == next_dt and live_px) else None,
+            live_hhmm=live_hhmm if live_date == next_dt else "",
+            include_live_tick=(live_date == next_dt),
+        )
+        if sim is None:
+            continue
+
+        eod_eval = _evaluate_eod_status("ACTIVE_TODAY", win_str, sim, next_dt, now_ist)
+        ok_int = None if eod_eval["eod_succeeded"] is None else (1 if eod_eval["eod_succeeded"] else 0)
+        upd_records.append((
+            pred_key, sig_dt, next_dt, "ARMED_NEXT", sym, arch_name,
+            d_dir, win_str, int(eb), float(sl_mult), tp_pct_val, round(eval_atr, 2),
+            round(sim["entry_px"], 2), round(sim["sl_px"], 2), round(sim["p1_px"], 2),
+            round(sim["tp_px"], 2) if sim["tp_px"] else None,
+            eod_eval["eod_exit_px"], eod_eval["eod_net_ret"], round(float(sim["raw_net"]), 2),
+            eod_eval["eod_mfe"], eod_eval["eod_mae"],
+            eod_eval["eod_status"], ok_int, eod_eval["eod_detail"],
+            st60_pwr, dos_pwr, now_ts,
+        ))
+
+        if next_dt == latest_15m and (sym, arch_name) not in active_keys:
+            active_keys.add((sym, arch_name))
+            ref_px = sim["entry_px"]
+            cur_px = live_px if (live_date == next_dt and live_px) else float(g_next.iloc[-1]["Close"])
+            raw_move = ((cur_px - ref_px) / ref_px * 100.0) if d_dir == "CE" else ((ref_px - cur_px) / ref_px * 100.0)
+            st60 = entry["stats60_map"].get(arch_name, {"n": 0, "wr": 0.0, "pwr": float(st60_pwr or 0.0), "pf": 0.0})
+            dos = dossier_lookup.get((sym, arch_name))
+            bkt_info = bucket_meta.get(arch.bucket, {"short": arch.bucket, "color": "#9ca3af"})
+            act_meta = _assess_multi_skill_action(
+                arch, d_dir, win_str, "ACTIVE_TODAY", None, entry.get("cur_rng_pct"),
+                live_inf.get("chg") if live_date == next_dt else None,
+                live_inf.get("oi_pct") if live_date == next_dt else None,
+                float(dos["oos"]["pf"]) if dos else None, float(st60["pf"]),
+            )
+            items.append({
+                "symbol": sym,
+                "archetype": arch_name,
+                "bucket": arch.bucket,
+                "bucket_short": bkt_info["short"],
+                "bucket_color": bkt_info["color"],
+                "direction": d_dir,
+                "window": win_str,
+                "entry_bar": int(eb),
+                "sl_atr_mult": float(sl_mult),
+                "tp_pct": tp_pct_val,
+                "rule": arch.rule_text,
+                "cond_vals": f"Armed on {sig_dt}",
+                "sl_tp": act_meta["exec_plan"],
+                "action_call": act_meta["action_call"],
+                "oi_tag": act_meta["oi_tag"],
+                "vol_tag": act_meta["vol_tag"],
+                "conf_badge": act_meta["conf_badge"],
+                "conf_col": act_meta["conf_col"],
+                "skill_confirmed": act_meta["skill_confirmed"],
+                "action_mode": "ACTIVE_TODAY",
+                "today_dt": next_dt,
+                "signal_date": sig_dt,
+                "ref_px": round(ref_px, 2),
+                "live_px": round(cur_px, 2),
+                "sl_px": round(sim["sl_px"], 2),
+                "p1_px": round(sim["p1_px"], 2),
+                "tp_px": round(sim["tp_px"], 2) if sim["tp_px"] else None,
+                "today_pnl": round(raw_move, 2),
+                "atr_pct": round(eval_atr, 2),
+                "oi_pct": round(live_inf["oi_pct"], 1) if live_inf.get("oi_pct") is not None else None,
+                "st60_n": st60["n"],
+                "st60_wr": st60["wr"],
+                "st60_pwr": st60["pwr"],
+                "st60_pf": st60["pf"],
+                "proven70": True,
+                "is_3y": dos is not None,
+                "dos_pwr": float(dos["partial_all"]["wr"]) if dos else dos_pwr,
+                "dos_oos_pf": dos["oos"]["pf"] if dos else None,
+                "dos_hy": f"{dos['hy_pos']}/{dos['hy_tot']}" if dos else None,
+                "eod_status": eod_eval["eod_status"],
+                "eod_succeeded": eod_eval["eod_succeeded"],
+                "eod_mark": eod_eval["eod_mark"],
+                "eod_label": eod_eval["eod_label"],
+                "eod_detail": eod_eval["eod_detail"],
+                "eod_net_ret": eod_eval["eod_net_ret"],
+                "eod_raw_ret": round(float(sim["raw_net"]), 2),
+                "eod_exit_px": eod_eval["eod_exit_px"],
+                "eod_exit_time": eod_eval["eod_exit_time"],
+                "eod_mfe": eod_eval["eod_mfe"],
+                "eod_mae": eod_eval["eod_mae"],
+                "from_prior_armed": True,
+            })
+
+    if upd_records:
+        try:
+            db_manager.upsert_algo70_outcomes(upd_records, conn=conn)
+        except Exception:
+            pass
 
 
 def _fmt(val: Any, suffix: str = "", prec: int = 2, signed: bool = False) -> str:
@@ -818,6 +1236,11 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
     act_70 = sum(1 for x in items_70 if x["action_mode"] == "ACTIVE_TODAY")
     arm_70 = sum(1 for x in items_70 if x["action_mode"] == "ARMED_NEXT")
     conf_70 = sum(1 for x in items_70 if x["skill_confirmed"] == 1)
+    win_70 = sum(1 for x in items_70 if x.get("eod_succeeded") is True)
+    loss_70 = sum(1 for x in items_70 if x.get("eod_succeeded") is False)
+    pend_70 = sum(1 for x in items_70 if x.get("eod_succeeded") is None)
+    val_70 = win_70 + loss_70
+    wr_70 = round(win_70 / val_70 * 100.0, 1) if val_70 > 0 else None
 
     rows_html = ""
     for x in items:
@@ -847,9 +1270,20 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
         bkt_badge = f'<span class="badge" style="background:rgba(59,130,246,0.16); color:{x["bucket_color"]}; border:1px solid {x["bucket_color"]}; font-size:10px;">{html.escape(x["bucket_short"])}</span>'
         conf_html = f'<span style="font-size:10px; font-weight:700; color:{x["conf_col"]};">{html.escape(x["conf_badge"])}</span>'
 
+        eod_ok = x.get("eod_succeeded")
+        if eod_ok is True:
+            eod_tag = "WIN"
+            eod_badge = f'<span class="badge" style="background:rgba(16,185,129,0.22); color:#34d399; border:1px solid #10b981; font-size:11px;">{html.escape(x["eod_label"])}</span>'
+        elif eod_ok is False:
+            eod_tag = "LOSS"
+            eod_badge = f'<span class="badge" style="background:rgba(239,68,68,0.22); color:#fca5a5; border:1px solid #ef4444; font-size:11px;">{html.escape(x["eod_label"])}</span>'
+        else:
+            eod_tag = "PENDING"
+            eod_badge = f'<span class="badge" style="background:rgba(100,116,139,0.22); color:#cbd5e1; border:1px solid #64748b; font-size:11px;">{html.escape(x["eod_label"])}</span>'
+
         init_style = "" if x["proven70"] else ' style="display:none;"'
         rows_html += f"""
-        <tr class="action-scan-row" data-sym="{html.escape(x['symbol'])}" data-dir="{html.escape(x['direction'])}" data-mode="{html.escape(x['action_mode'])}" data-bucket="{html.escape(x['bucket'])}" data-conf="{x['skill_confirmed']}" data-p70="{1 if x['proven70'] else 0}"{init_style}>
+        <tr class="action-scan-row" data-sym="{html.escape(x['symbol'])}" data-dir="{html.escape(x['direction'])}" data-mode="{html.escape(x['action_mode'])}" data-bucket="{html.escape(x['bucket'])}" data-conf="{x['skill_confirmed']}" data-p70="{1 if x['proven70'] else 0}" data-eod="{eod_tag}"{init_style}>
             <td style="font-weight:800; color:#fff; font-size:14px;">{html.escape(x['symbol'])}<br>{bkt_badge}<br><span style="font-size:10px; color:#9ca3af;">ATR {_fmt(x['atr_pct'], '%', 2)}{oi_txt}</span></td>
             <td>{st_badge}<br>{conf_html}</td>
             <td style="font-size:11px; white-space:normal; min-width:170px;">{dir_badge}<br><strong style="color:#fff;">{html.escape(x['action_call'])}</strong><br><span style="font-size:10px; color:#93c5fd;">{html.escape(x['oi_tag'])} &bull; {html.escape(x['vol_tag'])}</span></td>
@@ -857,9 +1291,14 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
             <td style="font-size:12px;"><span style="color:#f87171;">SL: ₹{_fmt(x['sl_px'], '', 2)}</span><br><span style="color:#34d399;">50%@+1%: ₹{_fmt(x['p1_px'], '', 2)} | TP: {tp_str}</span></td>
             <td style="font-size:11px; white-space:normal; min-width:225px;"><strong style="color:#fff;">{html.escape(x['archetype'])}</strong><br><code>{html.escape(x['rule'])}</code><br><span style="color:#fcd34d;">Match: {html.escape(x['cond_vals'])}</span></td>
             <td style="font-size:12px; white-space:normal;">{proof_badge}60d: <strong style="color:{wr_col};">{x['st60_wr']}% &rarr; {x['st60_pwr']}%</strong><br><span style="font-size:10px; color:#9ca3af;">n={x['st60_n']} | PF={x['st60_pf']}</span></td>
+            <td style="font-size:11px; white-space:normal; min-width:155px;">{eod_badge}<br><span style="font-size:10px; color:#9ca3af;">{html.escape(x['eod_detail'])}</span></td>
         </tr>
         """
 
+    eod_banner_txt = (
+        f' &bull; EOD Validated: <strong style="color:#34d399;">{win_70} ✅</strong> / <strong style="color:#f87171;">{loss_70} ❌</strong> (<strong>{wr_70}%</strong>)'
+        if val_70 > 0 else ""
+    )
     arch_cnt = scan.get("archetype_count", len(ARCHETYPES))
     track_cnt = scan.get("dossier_tracks", len(dossier_lookup))
     html_out = f"""
@@ -872,7 +1311,7 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
                     <h2 style="margin-bottom:4px; font-size:20px;">70%+ Proven Skill Action List (All {scan.get('scanned', 0)} F&amp;O Futures)</h2>
                     <div id="action-scan-summary" style="font-size:12px; color:#cbd5e1;">
                         As Of: <strong>{html.escape(str(scan.get('asof', '—')))}</strong> &bull;
-                        NIFTY RSI14: <strong style="color:#fbbf24;">{_fmt(scan.get('nifty_rsi'), '', 1)}</strong> &bull;
+                        NIFTY RSI14: <strong style="color:#fbbf24;">{_fmt(scan.get('nifty_rsi'), '', 1)}</strong>{eod_banner_txt} &bull;
                         Showing <strong style="color:#34d399;">{len(items_70)}</strong> high-probability actions ({act_70} In Action Now, {arm_70} Armed Next Open, {conf_70} Skill-Confirmed).
                     </div>
                 </div>
@@ -900,6 +1339,12 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
                         <option value="ALL">All Confluence</option>
                         <option value="CONF">✅ Skill Confirmed ({conf_70})</option>
                     </select>
+                    <select id="act-filter-eod" onchange="filterActionScanner()" style="background:#0f172a; border:1px solid #374151; color:#fff; padding:6px 10px; border-radius:6px; font-size:12px;">
+                        <option value="ALL">All EOD Status</option>
+                        <option value="WIN">✅ Succeeded ({win_70})</option>
+                        <option value="LOSS">❌ Failed ({loss_70})</option>
+                        <option value="PENDING">⏳ Live / Next ({pend_70})</option>
+                    </select>
                     <select id="act-filter-gate" onchange="filterActionScanner()" style="background:#0f172a; border:1px solid #10b981; color:#34d399; padding:6px 10px; border-radius:6px; font-size:12px; font-weight:700;">
                         <option value="P70" selected>🏆 70%+ Proven Only</option>
                         <option value="P60">✅ Include 60%+ Proven</option>
@@ -925,8 +1370,8 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
                     Pairs each signal with live <strong>OI Buildup/Covering</strong> (`OI &gt; +1.5%` confirms CE/PE direction; counter-OI warns half size) and <strong>20D Time-of-Day Relative Volume / 10D Dry-up (&lt;50%)</strong> / <strong>High-Vol Surge (&ge;110%)</strong> to tag `✅ SKILL CONFIRMED` setups.
                 </div>
                 <div>
-                    <strong style="color:#fbbf24;">3. Exact Execution Protocol:</strong><br>
-                    Act at listed window (`09:15 / 09:30 / 09:45 / 10:00`) using indicated strike (`ATM or 0.60Δ ITM` when PF &ge; 2.0, else `0.65–0.70Δ ITM`). Book <strong>50% at `50%@+1%`</strong> and trail SL to cost.
+                    <strong style="color:#fbbf24;">3. Exact Execution &amp; EOD Validation:</strong><br>
+                    Act at listed window (`09:15 / 09:30 / 09:45 / 10:00`) using indicated strike (`ATM or 0.60Δ ITM` when PF &ge; 2.0, else `0.65–0.70Δ ITM`). Book <strong>50% at `50%@+1%`</strong> and trail SL to cost. EOD Validation checks 15m bars SL-first and marks `✅` (TP Hit, 50%@+1%+BE, or positive EOD close) vs `❌` (SL Hit or negative EOD close).
                 </div>
             </div>
         </div>
@@ -944,6 +1389,7 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
                             <th>SL &amp; Targets (Part+BE)</th>
                             <th>Fulfilled Condition &amp; Live Match</th>
                             <th>Proven Win Rate</th>
+                            <th>EOD Result</th>
                         </tr>
                     </thead>
                     <tbody id="action-scan-tbody">
@@ -965,6 +1411,7 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
             const dir = document.getElementById('act-filter-dir')?.value || 'ALL';
             const bkt = document.getElementById('act-filter-bucket')?.value || 'ALL';
             const conf = document.getElementById('act-filter-conf')?.value || 'ALL';
+            const eod = document.getElementById('act-filter-eod')?.value || 'ALL';
             const gate = document.getElementById('act-filter-gate')?.value || 'P70';
             const rows = document.querySelectorAll('#action-scan-tbody tr.action-scan-row');
             let shown = 0, actCnt = 0, armCnt = 0, confCnt = 0;
@@ -974,8 +1421,9 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
                 const okDir = dir === 'ALL' || tr.dataset.dir === dir;
                 const okBkt = bkt === 'ALL' || tr.dataset.bucket === bkt;
                 const okConf = conf === 'ALL' || tr.dataset.conf === '1';
+                const okEod = eod === 'ALL' || tr.dataset.eod === eod;
                 const okGate = gate === 'P60' || tr.dataset.p70 === '1';
-                const show = okSym && okMode && okDir && okBkt && okConf && okGate;
+                const show = okSym && okMode && okDir && okBkt && okConf && okEod && okGate;
                 tr.style.display = show ? '' : 'none';
                 if (show) {{
                     shown++;
@@ -996,6 +1444,13 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
     algo70_payload = {
         "asof": str(scan.get("asof", "—")),
         "scanned": scan.get("scanned", 0),
+        "eod_summary": {
+            "succeeded": win_70,
+            "failed": loss_70,
+            "pending": pend_70,
+            "validated": val_70,
+            "win_rate": wr_70,
+        },
         "items": [
             {
                 "symbol": x["symbol"],
@@ -1023,6 +1478,17 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
                 "is_3y": x["is_3y"],
                 "dos_pwr": x["dos_pwr"],
                 "dos_oos_pf": x["dos_oos_pf"],
+                "eod_status": x.get("eod_status"),
+                "eod_succeeded": x.get("eod_succeeded"),
+                "eod_mark": x.get("eod_mark"),
+                "eod_label": x.get("eod_label"),
+                "eod_detail": x.get("eod_detail"),
+                "eod_net_ret": x.get("eod_net_ret"),
+                "eod_exit_px": x.get("eod_exit_px"),
+                "eod_exit_time": x.get("eod_exit_time"),
+                "eod_mfe": x.get("eod_mfe"),
+                "eod_mae": x.get("eod_mae"),
+                "from_prior_armed": x.get("from_prior_armed", False),
             }
             for x in items_70
         ],

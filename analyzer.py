@@ -2667,9 +2667,15 @@ def generate_dashboard(symbols):
                 <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 12px;">
                     <div>
                         <h2 style="margin-bottom: 2px; font-size: 17px;">🧬 70%+ Proven Institutional Futures &mdash; Live &amp; Next-Open Popup List</h2>
-                        <div id="gold-algo70-sub" style="font-size: 12px; color: var(--text-muted);">Auto-scans all ~200 F&amp;O futures every poll; pops up here with chime + toast whenever a 70%+ proven combination is IN ACTION or ARMED.</div>
+                        <div id="gold-algo70-sub" style="font-size: 12px; color: var(--text-muted);">Auto-scans all ~200 F&amp;O futures every poll; pops up here with chime + toast whenever a 70%+ proven combination is IN ACTION or ARMED, and validates outcomes at EOD.</div>
                     </div>
-                    <button onclick="switchTab('decoder')" class="btn-reset-filters" style="padding: 6px 12px; font-size: 12px;">⚡ Open Action Scanner &rarr;</button>
+                    <div style="display: flex; gap: 6px; flex-wrap: wrap; align-items: center;">
+                        <button type="button" class="algo70-eod-btn" data-eod="ALL" onclick="setAlgo70EodFilter('ALL')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid #a855f7; background: #a855f7; color: #fff; font-size: 11px; font-weight: 700; cursor: pointer;">All</button>
+                        <button type="button" class="algo70-eod-btn" data-eod="WIN" onclick="setAlgo70EodFilter('WIN')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #34d399; font-size: 11px; font-weight: 700; cursor: pointer;">✅ Succeeded</button>
+                        <button type="button" class="algo70-eod-btn" data-eod="LOSS" onclick="setAlgo70EodFilter('LOSS')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #f87171; font-size: 11px; font-weight: 700; cursor: pointer;">❌ Failed</button>
+                        <button type="button" class="algo70-eod-btn" data-eod="PENDING" onclick="setAlgo70EodFilter('PENDING')" style="padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: #cbd5e1; font-size: 11px; font-weight: 700; cursor: pointer;">⏳ Live / Next</button>
+                        <button onclick="switchTab('decoder')" class="btn-reset-filters" style="padding: 6px 12px; font-size: 12px;">⚡ Open Action Scanner &rarr;</button>
+                    </div>
                 </div>
                 <div id="gold-algo70-wrap"></div>
             </div>
@@ -6092,6 +6098,13 @@ def generate_dashboard(symbols):
 
         let seenAlgo70Keys = new Set();
         let algo70Primed = false;
+        let algo70EodFilter = localStorage.getItem('algo70EodFilter') || 'ALL';
+
+        function setAlgo70EodFilter(mode) {{
+            algo70EodFilter = mode || 'ALL';
+            localStorage.setItem('algo70EodFilter', algo70EodFilter);
+            renderGoldAlgo70();
+        }}
 
         function renderGoldAlgo70() {{
             const wrap = document.getElementById('gold-algo70-wrap');
@@ -6127,18 +6140,46 @@ def generate_dashboard(symbols):
                 }}
             }}
 
-            const filtered = allItems.filter(x => {{
+            const sideFiltered = allItems.filter(x => {{
                 if (goldSideFilter === 'CE') return x.direction === 'CE';
                 if (goldSideFilter === 'PE') return x.direction === 'PE';
                 return true;
             }});
-            const activeCnt = filtered.filter(x => x.action_mode === 'ACTIVE_TODAY').length;
-            const armedCnt = filtered.filter(x => x.action_mode === 'ARMED_NEXT').length;
+            const activeCnt = sideFiltered.filter(x => x.action_mode === 'ACTIVE_TODAY').length;
+            const armedCnt = sideFiltered.filter(x => x.action_mode === 'ARMED_NEXT').length;
+            const winCnt = sideFiltered.filter(x => x.eod_succeeded === true).length;
+            const lossCnt = sideFiltered.filter(x => x.eod_succeeded === false).length;
+            const pendCnt = sideFiltered.filter(x => x.eod_succeeded === null || x.eod_succeeded === undefined).length;
+            const valCnt = winCnt + lossCnt;
+            const wrTxt = valCnt > 0 ? `${{((winCnt / valCnt) * 100).toFixed(1)}}%` : '—';
+
+            document.querySelectorAll('.algo70-eod-btn').forEach(btn => {{
+                const m = btn.getAttribute('data-eod');
+                const active = m === algo70EodFilter;
+                btn.style.background = active ? '#a855f7' : '#0f172a';
+                btn.style.borderColor = active ? '#a855f7' : 'var(--border)';
+                btn.style.color = active ? '#fff' : (m === 'WIN' ? '#34d399' : m === 'LOSS' ? '#f87171' : '#cbd5e1');
+                if (m === 'ALL') btn.textContent = `All (${{sideFiltered.length}})`;
+                else if (m === 'WIN') btn.textContent = `✅ Succeeded (${{winCnt}})`;
+                else if (m === 'LOSS') btn.textContent = `❌ Failed (${{lossCnt}})`;
+                else if (m === 'PENDING') btn.textContent = `⏳ Live / Next (${{pendCnt}})`;
+            }});
+
+            const filtered = sideFiltered.filter(x => {{
+                if (algo70EodFilter === 'WIN') return x.eod_succeeded === true;
+                if (algo70EodFilter === 'LOSS') return x.eod_succeeded === false;
+                if (algo70EodFilter === 'PENDING') return x.eod_succeeded === null || x.eod_succeeded === undefined;
+                return true;
+            }});
+
             if (subEl) {{
-                subEl.textContent = `Scanned ${{payload.scanned || 0}} F&O Futures (As Of ${{payload.asof || '—'}}) | Showing ${{filtered.length}} 70%+ Proven Hits (${{activeCnt}} In Action Today, ${{armedCnt}} Armed Next Open)`;
+                const eodSummaryTxt = valCnt > 0
+                    ? ` | EOD Validated: ${{winCnt}} ✅ / ${{lossCnt}} ❌ (${{wrTxt}} Win Rate)`
+                    : '';
+                subEl.textContent = `Scanned ${{payload.scanned || 0}} F&O Futures (As Of ${{payload.asof || '—'}}) | Showing ${{filtered.length}}/${{sideFiltered.length}} 70%+ Hits (${{activeCnt}} In Action Today, ${{armedCnt}} Armed Next Open)${{eodSummaryTxt}}`;
             }}
             if (filtered.length === 0) {{
-                wrap.innerHTML = `<div style="padding: 16px; text-align: center; background: rgba(15,23,42,0.45); border: 1px dashed var(--border); border-radius: 8px; color: var(--text-muted); font-size: 13px;">No 70%+ proven ${{goldSideFilter === 'ALL' ? 'CE/PE' : goldSideFilter}} futures triggered right now. Check the full scanner for Watch &amp; 60%+ setups.</div>`;
+                wrap.innerHTML = `<div style="padding: 16px; text-align: center; background: rgba(15,23,42,0.45); border: 1px dashed var(--border); border-radius: 8px; color: var(--text-muted); font-size: 13px;">No 70%+ proven ${{goldSideFilter === 'ALL' ? 'CE/PE' : goldSideFilter}} futures match this EOD/side filter right now. Check the full scanner for Watch &amp; 60%+ setups.</div>`;
                 return;
             }}
             const rowsHtml = filtered.map(x => {{
@@ -6156,14 +6197,26 @@ def generate_dashboard(symbols):
                 const actCall = x.action_call ? `<strong style="color:#34d399;">${{x.action_call}}</strong><br>` : '';
                 const condVals = x.cond_vals ? `<span style="color:#fcd34d; font-size:10px;">[${{x.cond_vals}}]</span><br>` : '';
                 const oiVol = (x.oi_tag || x.vol_tag) ? `<span style="color:#93c5fd; font-size:10px;">${{x.oi_tag || ''}} &bull; ${{x.vol_tag || ''}}</span>` : '';
+
+                let eodBg = 'rgba(100,116,139,0.20)', eodCol = '#cbd5e1', eodBd = '#64748b';
+                if (x.eod_succeeded === true) {{
+                    eodBg = 'rgba(16,185,129,0.22)'; eodCol = '#34d399'; eodBd = '#10b981';
+                }} else if (x.eod_succeeded === false) {{
+                    eodBg = 'rgba(239,68,68,0.22)'; eodCol = '#fca5a5'; eodBd = '#ef4444';
+                }}
+                const eodLabel = x.eod_label || (isAct ? '⏳ Live' : '⏳ Next Open');
+                const eodDetail = x.eod_detail || '';
+                const priorTag = x.from_prior_armed ? `<br><span style="font-size:10px; color:#fbbf24;">From Prior Armed</span>` : '';
+
                 return `
                 <tr>
-                    <td>${{actBadge}}<br><span style="font-size:10px; color:#9ca3af;">${{x.window}}</span></td>
+                    <td>${{actBadge}}<br><span style="font-size:10px; color:#9ca3af;">${{x.window}}</span>${{priorTag}}</td>
                     <td style="font-weight:800; color:#fff; font-size:13px;">${{x.symbol}}<br>${{bktHtml}}</td>
                     <td><span class="badge" style="background:${{dirBg}}; color:${{dirCol}}; border:1px solid ${{dirCol}};">BUY ${{x.direction}}</span><br><span style="font-size:10px; color:#cbd5e1;">${{x.conf_badge || ''}}</span></td>
                     <td>₹${{x.close !== null ? x.close.toFixed(2) : '—'}} <span style="font-size:10px; color:#9ca3af;">(ATR ${{x.atr_pct !== null ? x.atr_pct + '%' : '—'}})</span><br><span style="font-size:10px; color:#93c5fd;">${{x.today_pnl || ''}}</span></td>
                     <td style="font-size:11px; white-space:normal;">${{actCall}}<strong>${{x.archetype}}</strong><br><code>${{x.rule}}</code><br>${{condVals}}${{oiVol}}<br><span style="color:#93c5fd;">${{x.sl_tp}}</span></td>
                     <td style="font-size:12px;">${{proofTxt}}60d: <strong style="color:#34d399;">${{x.st60_wr}}% &rarr; ${{x.st60_pwr}}% Part+BE</strong><br><span style="font-size:10px; color:#9ca3af;">n=${{x.st60_n}} | PF=${{x.st60_pf}}</span></td>
+                    <td style="font-size:11px; white-space:normal; min-width:155px;"><span class="badge" style="background:${{eodBg}}; color:${{eodCol}}; border:1px solid ${{eodBd}}; font-size:11px; font-weight:700;">${{eodLabel}}</span><br><span style="font-size:10px; color:#9ca3af;">${{eodDetail}}</span></td>
                 </tr>`;
             }}).join('');
             wrap.innerHTML = `
@@ -6177,6 +6230,7 @@ def generate_dashboard(symbols):
                                 <th>Price &amp; Live Move</th>
                                 <th>Skill Conditions, OI/Vol &amp; SL/TP</th>
                                 <th>Proven Success Rate</th>
+                                <th>EOD Validation</th>
                             </tr>
                         </thead>
                         <tbody>${{rowsHtml}}</tbody>
