@@ -3765,9 +3765,12 @@ def generate_dashboard(symbols):
                     }}
                     tbody.innerHTML = json.data.map(row => {{
                         const isBull = row.signal === 'Bullish';
+                        const isBear = row.signal === 'Bearish';
                         const badgeStyle = isBull
                             ? 'background: rgba(16,185,129,0.15); color: #10b981; border: 1px solid rgba(16,185,129,0.4);'
-                            : 'background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.4);';
+                            : isBear
+                                ? 'background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.4);'
+                                : 'background: rgba(245,158,11,0.15); color: #f59e0b; border: 1px solid rgba(245,158,11,0.4);';
                         return `
                             <tr style="border-bottom: 1px solid #1e293b;">
                                 <td style="padding: 10px; font-weight: 600;">${{row.symbol}}</td>
