@@ -3736,7 +3736,7 @@ def generate_dashboard(symbols):
         <script>
             async function loadOptionsOI() {{
                 try {{
-                    const res = await fetch('http://localhost:8000/api/options-oi');
+                    const res = await fetch('/api/options-oi');
                     const json = await res.json();
                     document.getElementById('options-oi-updated').textContent = json.last_updated || '--';
                     const tbody = document.getElementById('options-oi-body');

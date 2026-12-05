@@ -172,6 +172,20 @@ class TrackerWebHandler(BaseHTTPRequestHandler):
                     self.wfile.write(f.read())
             else:
                 self.wfile.write(json.dumps({}).encode('utf-8'))
+        elif parsed.path == '/api/options-oi':
+            try:
+                resp = requests.get('http://localhost:8000/api/options-oi', timeout=5)
+                self.send_response(resp.status_code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_cors_headers()
+                self.end_headers()
+                self.wfile.write(resp.content)
+            except Exception as e:
+                self.send_response(502)
+                self.send_header('Content-Type', 'application/json')
+                self.send_cors_headers()
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
         else:
             self.send_response(404)
             self.send_cors_headers()
