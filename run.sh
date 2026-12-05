@@ -27,6 +27,7 @@ source venv/bin/activate
 echo "Installing dependencies (requirements.txt)..."
 pip install --upgrade pip -q
 pip install -r requirements.txt -q
+pip install -r /Users/sree/options-oi-tracker/requirements.txt -q
 
 echo "=========================================================="
 echo "🧹 Checking for existing server on port 8080..."
@@ -48,6 +49,23 @@ if [ -n "$EXISTING_PIDS" ]; then
         sleep 1
     fi
 fi
+
+echo "=========================================================="
+echo "🧹 Checking for existing Options OI server on port 8000..."
+echo "=========================================================="
+EXISTING_OI_PIDS=$(lsof -ti :8000 2>/dev/null || true)
+if [ -n "$EXISTING_OI_PIDS" ]; then
+    echo "Stopping stale Options OI process(es) on port 8000: $EXISTING_OI_PIDS"
+    kill $EXISTING_OI_PIDS 2>/dev/null || true
+    sleep 1
+fi
+
+echo "=========================================================="
+echo "📈 Starting Options OI Tracker (will open browser for login)..."
+echo "=========================================================="
+uvicorn backend:app --app-dir /Users/sree/options-oi-tracker --port 8000 &
+OI_PID=$!
+trap "kill $OI_PID 2>/dev/null || true" EXIT
 
 echo "=========================================================="
 echo "🚀 Starting MACD Momentum Tracker Daemon..."

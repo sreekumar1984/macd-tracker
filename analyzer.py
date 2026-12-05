@@ -2626,6 +2626,7 @@ def generate_dashboard(symbols):
         <button id="btn-tab-ai" class="tab-btn" onclick="switchTab('ai')">🤖 AI Optimizer</button>
         <button id="btn-tab-logs" class="tab-btn" onclick="switchTab('logs')">📝 System Logs</button>
         <button id="btn-tab-config" class="tab-btn" onclick="switchTab('config')">⚙️ Configuration</button>
+        <button id="btn-tab-options" class="tab-btn" onclick="switchTab('options')">📈 Options OI</button>
     </div>
 
     <!-- Tab 0: Today's Gold (Single Executive Attention Summary) -->
@@ -3704,6 +3705,70 @@ def generate_dashboard(symbols):
                 <label><input type="checkbox" id="cfg-col-analysis" onchange="toggleColumn('analysis')"> Analysis & Reasoning</label>
             </div>
         </div>
+    </div>
+
+    <!-- Tab: Options OI -->
+    <div id="tab-options" class="tab-content">
+        <div class="container" style="max-width: 1100px; margin: 0 auto;">
+            <div class="card">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 12px;">
+                    <h2 style="margin-bottom: 0;">📈 Quantsapp Option OI (Ordered by Frequency)</h2>
+                    <div style="color: #94a3b8; font-size: 13px;">Last updated: <span id="options-oi-updated">--</span></div>
+                </div>
+                <table style="width: 100%; border-collapse: collapse;">
+                    <thead>
+                        <tr style="border-bottom: 1px solid #334155; text-align: left; color: #94a3b8; font-size: 12px; text-transform: uppercase;">
+                            <th style="padding: 10px;">Symbol / Strike</th>
+                            <th style="padding: 10px;">Frequency</th>
+                            <th style="padding: 10px;">CE OI Chg</th>
+                            <th style="padding: 10px;">PE OI Chg</th>
+                            <th style="padding: 10px;">Price Chg %</th>
+                            <th style="padding: 10px;">Signal</th>
+                            <th style="padding: 10px;">Last Seen</th>
+                        </tr>
+                    </thead>
+                    <tbody id="options-oi-body">
+                        <tr><td colspan="7" style="padding: 16px; text-align: center; color: #94a3b8;">Connecting to Options OI service (http://localhost:8000)...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        <script>
+            async function loadOptionsOI() {{
+                try {{
+                    const res = await fetch('http://localhost:8000/api/options-oi');
+                    const json = await res.json();
+                    document.getElementById('options-oi-updated').textContent = json.last_updated || '--';
+                    const tbody = document.getElementById('options-oi-body');
+                    if (!json.data || !json.data.length) {{
+                        tbody.innerHTML = '<tr><td colspan="7" style="padding: 16px; text-align: center; color: #94a3b8;">Waiting for Quantsapp login / first poll...</td></tr>';
+                        return;
+                    }}
+                    tbody.innerHTML = json.data.map(row => {{
+                        const isBull = row.signal === 'Bullish';
+                        const badgeStyle = isBull
+                            ? 'background: rgba(16,185,129,0.15); color: #10b981; border: 1px solid rgba(16,185,129,0.4);'
+                            : 'background: rgba(239,68,68,0.15); color: #ef4444; border: 1px solid rgba(239,68,68,0.4);';
+                        return `
+                            <tr style="border-bottom: 1px solid #1e293b;">
+                                <td style="padding: 10px; font-weight: 600;">${{row.symbol}}</td>
+                                <td style="padding: 10px; font-weight: 700; color: #38bdf8;">${{row.frequency}}</td>
+                                <td style="padding: 10px;">${{Number(row.ce_oi_chg).toLocaleString()}}</td>
+                                <td style="padding: 10px;">${{Number(row.pe_oi_chg).toLocaleString()}}</td>
+                                <td style="padding: 10px;">${{row.price_chg > 0 ? '+' : ''}}${{row.price_chg}}%</td>
+                                <td style="padding: 10px;"><span style="padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; ${{badgeStyle}}">${{row.signal}}</span></td>
+                                <td style="padding: 10px; color: #94a3b8;">${{row.last_seen}}</td>
+                            </tr>
+                        `;
+                    }}).join('');
+                }} catch (err) {{
+                    document.getElementById('options-oi-body').innerHTML =
+                        '<tr><td colspan="7" style="padding: 16px; text-align: center; color: #f59e0b;">Options OI service not running on port 8000. Start it with: uvicorn backend:app --port 8000</td></tr>';
+                }}
+            }}
+            loadOptionsOI();
+            setInterval(loadOptionsOI, 60000);
+        </script>
     </div>
 
     <!-- Tab: System Logs -->
