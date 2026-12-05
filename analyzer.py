@@ -2392,8 +2392,9 @@ def generate_dashboard(symbols):
             display: block;
         }}
 
-        .container {{ display: grid; grid-template-columns: 1fr; gap: 24px; }}
+        .container {{ display: grid; grid-template-columns: minmax(0, 1fr); gap: 24px; }}
         .card {{
+            min-width: 0;
             background: var(--surface);
             border: 1px solid var(--border);
             border-radius: 16px;
