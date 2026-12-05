@@ -3731,6 +3731,7 @@ def generate_dashboard(symbols):
                     <h2 style="margin-bottom: 0;">📈 Quantsapp Option OI (Ordered by Frequency)</h2>
                     <div style="color: #94a3b8; font-size: 13px;">Last updated: <span id="options-oi-updated">--</span></div>
                 </div>
+                <div class="table-wrap">
                 <table style="width: 100%; border-collapse: collapse;">
                     <thead>
                         <tr style="border-bottom: 1px solid #334155; text-align: left; color: #94a3b8; font-size: 12px; text-transform: uppercase;">
@@ -3747,6 +3748,7 @@ def generate_dashboard(symbols):
                         <tr><td colspan="7" style="padding: 16px; text-align: center; color: #94a3b8;">Connecting to Options OI service (http://localhost:8000)...</td></tr>
                     </tbody>
                 </table>
+                </div>
             </div>
         </div>
         <script>
