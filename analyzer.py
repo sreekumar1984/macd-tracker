@@ -2436,7 +2436,7 @@ def generate_dashboard(symbols):
             background: #334155;
         }}
         
-        .table-wrap {{ max-height: 550px; overflow-y: auto; border-radius: 8px; border: 1px solid var(--border); }}
+        .table-wrap {{ max-height: 550px; overflow-y: auto; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: 8px; border: 1px solid var(--border); }}
         table {{ width: 100%; border-collapse: collapse; text-align: left; font-size: 13px; }}
         th {{ background: #1e293b; color: var(--text-muted); font-weight: 600; padding: 10px 12px; position: sticky; top: 0; z-index: 10; border-bottom: 1px solid var(--border); text-transform: uppercase; font-size: 10px; letter-spacing: 0.05em; cursor: pointer; user-select: none; transition: background 0.15s; }}
         th:hover {{ background: #334155 !important; }}
@@ -2578,6 +2578,22 @@ def generate_dashboard(symbols):
             0% {{ opacity: 0.7; }}
             50% {{ opacity: 1.0; }}
             100% {{ opacity: 0.7; }}
+        }}
+
+        @media (max-width: 768px) {{
+            body {{ padding: 12px; }}
+            header {{ flex-direction: column; align-items: flex-start; gap: 10px; margin-bottom: 14px; padding-bottom: 12px; }}
+            h1 {{ font-size: 20px; }}
+            h2 {{ font-size: 16px; flex-wrap: wrap; }}
+            .tabs-header {{ flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; gap: 6px; padding-bottom: 8px; margin-bottom: 14px; }}
+            .tabs-header::-webkit-scrollbar {{ display: none; }}
+            .tab-btn {{ white-space: nowrap; flex-shrink: 0; padding: 7px 12px; font-size: 13px; }}
+            .container {{ gap: 14px; }}
+            .card {{ padding: 12px; border-radius: 12px; margin-bottom: 14px; }}
+            table {{ font-size: 12px; }}
+            th, td {{ padding: 8px 8px; }}
+            .checkbox-group {{ grid-template-columns: 1fr; padding: 12px; }}
+            .toast {{ left: 12px; right: 12px; bottom: 12px; text-align: center; }}
         }}
     </style>
 </head>
