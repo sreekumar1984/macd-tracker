@@ -3,6 +3,13 @@
 # Navigate to the project directory
 cd "$(dirname "$0")"
 
+# Load environment variables (.env) if present
+if [ -f ".env" ]; then
+    set -a
+    source .env
+    set +a
+fi
+
 # Pull latest changes from git
 echo "=========================================================="
 echo "🔄 Pulling latest changes from Git..."
@@ -65,7 +72,37 @@ echo "📈 Starting Options OI Tracker (will open browser for login)..."
 echo "=========================================================="
 uvicorn backend:app --app-dir /Users/sree/options-oi-tracker --port 8000 &
 OI_PID=$!
-trap "kill $OI_PID 2>/dev/null || true" EXIT
+
+echo "=========================================================="
+echo "🌐 Starting Caffeinate & Cloudflared Tunnel (port 8080)..."
+echo "=========================================================="
+caffeinate -i &
+CAFF_PID=$!
+
+rm -f /tmp/cloudflared.log
+cloudflared tunnel --protocol http2 --url http://localhost:8080 > /tmp/cloudflared.log 2>&1 &
+CF_PID=$!
+
+trap "kill $OI_PID $CAFF_PID $CF_PID 2>/dev/null || true" EXIT
+
+# Wait up to 15s for the trycloudflare.com URL and send it to Telegram
+(
+    for _ in $(seq 1 15); do
+        TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' /tmp/cloudflared.log 2>/dev/null | head -n 1)
+        if [ -n "$TUNNEL_URL" ]; then
+            echo "🔗 Cloudflared URL: $TUNNEL_URL"
+            printf "%s" "$TUNNEL_URL" | pbcopy 2>/dev/null || true
+            if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+                curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+                    -d chat_id="${TELEGRAM_CHAT_ID}" \
+                    -d text="🚀 MACD + Options OI Dashboard: ${TUNNEL_URL}" >/dev/null
+                echo "📲 Sent Cloudflared URL to Telegram!"
+            fi
+            break
+        fi
+        sleep 1
+    done
+) &
 
 echo "=========================================================="
 echo "🚀 Starting MACD Momentum Tracker Daemon..."

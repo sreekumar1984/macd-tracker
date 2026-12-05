@@ -26,3 +26,5 @@ research/data/
 research/__pycache__/
 
 
+
+.env
