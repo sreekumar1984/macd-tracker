@@ -3805,7 +3805,14 @@ def generate_dashboard(symbols):
             document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(content => content.classList.remove('active-content'));
             
-            if (tabName === 'gold') {{
+            if (tabName === 'options') {{
+                document.getElementById('btn-tab-options').classList.add('active');
+                document.getElementById('tab-options').classList.add('active-content');
+                localStorage.setItem('activeTab', 'options');
+                if (typeof loadOptionsOI === 'function') {{
+                    loadOptionsOI();
+                }}
+            }} else if (tabName === 'gold') {{
                 document.getElementById('btn-tab-gold').classList.add('active');
                 document.getElementById('tab-gold').classList.add('active-content');
                 localStorage.setItem('activeTab', 'gold');
