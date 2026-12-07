@@ -1330,6 +1330,99 @@ def run_eod_retrospective(date_str=None, force=False):
             
     conn.close()
 
+def compute_cpr_for_symbols(conn, symbols):
+    """Compute Central Pivot Range (CPR) and narrowband classification from macd_records."""
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT symbol,
+               substr(timestamp, 1, 10) AS trade_date,
+               MAX(price) AS high_p,
+               MIN(price) AS low_p,
+               (SELECT m2.price FROM macd_records m2
+                WHERE m2.symbol = macd_records.symbol
+                  AND substr(m2.timestamp, 1, 10) = substr(macd_records.timestamp, 1, 10)
+                ORDER BY m2.timestamp DESC LIMIT 1) AS close_p
+        FROM macd_records
+        WHERE price IS NOT NULL AND price > 0
+        GROUP BY symbol, trade_date
+        ORDER BY symbol, trade_date ASC
+    """)
+    rows = cursor.fetchall()
+    by_sym = {}
+    for sym, tdate, high_p, low_p, close_p in rows:
+        if sym not in by_sym:
+            by_sym[sym] = []
+        by_sym[sym].append((tdate, float(high_p), float(low_p), float(close_p)))
+
+    results = []
+    sym_set = set(symbols) if symbols else set(by_sym.keys())
+    for sym in sorted(sym_set):
+        history = by_sym.get(sym, [])
+        if len(history) < 2:
+            continue
+        prev_date, h, l, c = history[-2]
+        ltp_date, _, _, ltp = history[-1]
+
+        pp = (h + l + c) / 3.0
+        bc = (h + l) / 2.0
+        tc = 2.0 * pp - bc
+        cpr_top = max(tc, bc)
+        cpr_bottom = min(tc, bc)
+        cpr_width = abs(tc - bc)
+        cpr_width_pct = (cpr_width / pp) * 100.0 if pp > 0 else 0.0
+
+        hist_widths = []
+        for _, hh, ll, cc in history[-22:-1]:
+            hpp = (hh + ll + cc) / 3.0
+            hbc = (hh + ll) / 2.0
+            htc = 2.0 * hpp - hbc
+            if hpp > 0:
+                hist_widths.append((abs(htc - hbc) / hpp) * 100.0)
+
+        if hist_widths:
+            le_count = sum(1 for w in hist_widths if w <= cpr_width_pct)
+            pct_rank = (le_count / len(hist_widths)) * 100.0
+            avg_width_pct = sum(hist_widths) / len(hist_widths)
+        else:
+            pct_rank = 50.0
+            avg_width_pct = cpr_width_pct
+
+        is_narrow = (cpr_width_pct < 0.30) or (pct_rank <= 20.0)
+        if cpr_width_pct < 0.15:
+            band_type = "ULTRA_NARROW"
+        elif is_narrow:
+            band_type = "NARROW"
+        elif cpr_width_pct < 0.60:
+            band_type = "NORMAL"
+        else:
+            band_type = "WIDE"
+
+        if ltp > cpr_top:
+            position = "ABOVE_CPR"
+        elif ltp < cpr_bottom:
+            position = "BELOW_CPR"
+        else:
+            position = "INSIDE_CPR"
+
+        results.append({
+            "symbol": sym,
+            "ltp": round(ltp, 2),
+            "prev_date": prev_date,
+            "pp": round(pp, 2),
+            "cpr_top": round(cpr_top, 2),
+            "cpr_bottom": round(cpr_bottom, 2),
+            "cpr_width": round(cpr_width, 2),
+            "cpr_width_pct": round(cpr_width_pct, 3),
+            "avg_width_pct": round(avg_width_pct, 3),
+            "pct_rank": round(pct_rank, 1),
+            "is_narrow": is_narrow,
+            "band_type": band_type,
+            "position": position,
+        })
+
+    results.sort(key=lambda x: x["cpr_width_pct"])
+    return results
+
 def generate_dashboard(symbols):
     config = load_config()
     alert_types_meta = [
@@ -1476,6 +1569,47 @@ def generate_dashboard(symbols):
     sniper_payload_json_str = json.dumps(sniper_payload, separators=(',', ':'))
     edge_meta_json_str = json.dumps(edge_meta_payload, separators=(',', ':'))
     gold_payload_json_str = json.dumps(gold_payload, separators=(',', ':'))
+
+    cpr_data = compute_cpr_for_symbols(conn, symbols)
+    cpr_total_count = len(cpr_data)
+    cpr_narrow_count = sum(1 for r in cpr_data if r["is_narrow"])
+    cpr_ultra_count = sum(1 for r in cpr_data if r["band_type"] == "ULTRA_NARROW")
+    cpr_rows_html = ""
+    for r in cpr_data:
+        if r["band_type"] == "ULTRA_NARROW":
+            band_badge = '<span style="background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.45);padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;">🔥 ULTRA NARROW</span>'
+        elif r["band_type"] == "NARROW":
+            band_badge = '<span style="background:rgba(16,185,129,0.18);color:#34d399;border:1px solid rgba(16,185,129,0.4);padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;">✅ NARROW</span>'
+        elif r["band_type"] == "NORMAL":
+            band_badge = '<span style="background:rgba(148,163,184,0.14);color:#94a3b8;padding:2px 8px;border-radius:999px;font-size:11px;">NORMAL</span>'
+        else:
+            band_badge = '<span style="background:rgba(239,68,68,0.14);color:#f87171;padding:2px 8px;border-radius:999px;font-size:11px;">WIDE</span>'
+
+        if r["position"] == "ABOVE_CPR":
+            pos_badge = '<span style="color:#34d399;font-weight:600;">▲ Above CPR</span>'
+        elif r["position"] == "BELOW_CPR":
+            pos_badge = '<span style="color:#f87171;font-weight:600;">▼ Below CPR</span>'
+        else:
+            pos_badge = '<span style="color:#fbbf24;font-weight:600;">◆ Inside CPR</span>'
+
+        cpr_rows_html += (
+            f'<tr class="cpr-row" data-sym="{r["symbol"].lower()}" data-band="{r["band_type"]}" data-narrow="{"1" if r["is_narrow"] else "0"}" data-pos="{r["position"]}">'
+            f'<td style="font-weight:700;">{r["symbol"]}</td>'
+            f'<td>₹{r["ltp"]:.2f}</td>'
+            f'<td>₹{r["pp"]:.2f}</td>'
+            f'<td>₹{r["cpr_top"]:.2f}</td>'
+            f'<td>₹{r["cpr_bottom"]:.2f}</td>'
+            f'<td>₹{r["cpr_width"]:.2f}</td>'
+            f'<td style="font-weight:700;color:{"#34d399" if r["is_narrow"] else "#e2e8f0"};">{r["cpr_width_pct"]:.3f}%</td>'
+            f'<td>{r["avg_width_pct"]:.3f}%</td>'
+            f'<td>{r["pct_rank"]:.0f}%</td>'
+            f'<td>{band_badge}</td>'
+            f'<td>{pos_badge}</td>'
+            f'<td style="color:#94a3b8;font-size:12px;">{r["prev_date"]}</td>'
+            f'</tr>'
+        )
+    if not cpr_rows_html:
+        cpr_rows_html = '<tr><td colspan="12" style="text-align:center;color:#94a3b8;padding:24px;">Not enough historical sessions in macd_records to compute CPR yet.</td></tr>'
 
     conn.close()
     
@@ -2644,6 +2778,77 @@ def generate_dashboard(symbols):
         <button id="btn-tab-logs" class="tab-btn" onclick="switchTab('logs')">📝 System Logs</button>
         <button id="btn-tab-config" class="tab-btn" onclick="switchTab('config')">⚙️ Configuration</button>
         <button id="btn-tab-options" class="tab-btn" onclick="switchTab('options')">📈 Options OI</button>
+        <button id="btn-tab-cpr" class="tab-btn" onclick="switchTab('cpr')">📐 Narrow CPR</button>
+    </div>
+
+    <!-- Tab: Narrow CPR Scanner -->
+    <div id="tab-cpr" class="tab-content">
+        <div class="container">
+            <div class="card" style="margin-bottom: 18px; border-left: 5px solid #34d399; background: linear-gradient(135deg, rgba(16,185,129,0.08), rgba(15,23,42,0.85));">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+                    <div>
+                        <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.08em; color:#34d399; font-weight:700; margin-bottom:4px;">📐 Central Pivot Range (CPR) &amp; Narrowband Detector</div>
+                        <h2 style="margin-bottom:4px; font-size:19px;">Narrow CPR Breakout Watchlist</h2>
+                        <div style="font-size:13px; color:#cbd5e1;">Narrowband = CPR Width &lt; 0.30% of Pivot OR bottom 20th percentile of last 20 sessions. Ultra Narrow &lt; 0.15%.</div>
+                    </div>
+                    <div style="display:flex; gap:10px; flex-wrap:wrap;">
+                        <div style="background:rgba(15,23,42,0.75); border:1px solid var(--border); border-radius:10px; padding:10px 14px; text-align:center;">
+                            <div style="font-size:11px; color:#94a3b8;">Total Scanned</div>
+                            <div style="font-size:18px; font-weight:800; color:#e2e8f0;">{cpr_total_count}</div>
+                        </div>
+                        <div style="background:rgba(16,185,129,0.12); border:1px solid rgba(16,185,129,0.35); border-radius:10px; padding:10px 14px; text-align:center;">
+                            <div style="font-size:11px; color:#34d399;">Narrowband CPR</div>
+                            <div style="font-size:18px; font-weight:800; color:#34d399;">{cpr_narrow_count}</div>
+                        </div>
+                        <div style="background:rgba(245,158,11,0.12); border:1px solid rgba(245,158,11,0.35); border-radius:10px; padding:10px 14px; text-align:center;">
+                            <div style="font-size:11px; color:#fbbf24;">Ultra Narrow (&lt;0.15%)</div>
+                            <div style="font-size:18px; font-weight:800; color:#fbbf24;">{cpr_ultra_count}</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="card">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+                    <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                        <button type="button" class="cpr-filter-btn" data-filter="NARROW" onclick="setCprFilter('NARROW')" style="padding:6px 12px; border-radius:999px; border:1px solid #34d399; background:rgba(16,185,129,0.2); color:#34d399; font-size:12px; font-weight:700; cursor:pointer;">✅ Narrowband Only</button>
+                        <button type="button" class="cpr-filter-btn" data-filter="ULTRA" onclick="setCprFilter('ULTRA')" style="padding:6px 12px; border-radius:999px; border:1px solid var(--border); background:#0f172a; color:#fbbf24; font-size:12px; font-weight:700; cursor:pointer;">🔥 Ultra Narrow</button>
+                        <button type="button" class="cpr-filter-btn" data-filter="ALL" onclick="setCprFilter('ALL')" style="padding:6px 12px; border-radius:999px; border:1px solid var(--border); background:#0f172a; color:#cbd5e1; font-size:12px; font-weight:700; cursor:pointer;">📋 All Stocks</button>
+                        <select id="cpr-pos-filter" onchange="filterCprTable()" style="padding:6px 10px; border-radius:8px; border:1px solid var(--border); background:#0f172a; color:#e2e8f0; font-size:12px;">
+                            <option value="ALL">All Positions</option>
+                            <option value="ABOVE_CPR">▲ Above CPR</option>
+                            <option value="BELOW_CPR">▼ Below CPR</option>
+                            <option value="INSIDE_CPR">◆ Inside CPR</option>
+                        </select>
+                    </div>
+                    <input type="text" id="cpr-search-input" onkeyup="filterCprTable()" placeholder="Search symbol..." style="padding:7px 12px; border-radius:8px; border:1px solid var(--border); background:#0f172a; color:#e2e8f0; font-size:13px; min-width:190px;" />
+                </div>
+
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Symbol</th>
+                                <th>LTP</th>
+                                <th>Pivot (PP)</th>
+                                <th>CPR Top</th>
+                                <th>CPR Bottom</th>
+                                <th>Width (₹)</th>
+                                <th>Width %</th>
+                                <th>20D Avg %</th>
+                                <th>Pct Rank</th>
+                                <th>Band Type</th>
+                                <th>Position</th>
+                                <th>Prev Session</th>
+                            </tr>
+                        </thead>
+                        <tbody id="cpr-table-body">
+                            {cpr_rows_html}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
     </div>
 
     <!-- Tab 0: Today's Gold (Single Executive Attention Summary) -->
@@ -3823,6 +4028,36 @@ def generate_dashboard(symbols):
     <div id="toast" class="toast">Settings saved successfully!</div>
     
     <script>
+        let currentCprFilter = 'NARROW';
+        function setCprFilter(mode) {{
+            currentCprFilter = mode;
+            document.querySelectorAll('.cpr-filter-btn').forEach(btn => {{
+                const active = btn.getAttribute('data-filter') === mode;
+                btn.style.borderColor = active ? '#34d399' : 'var(--border)';
+                btn.style.background = active ? 'rgba(16,185,129,0.2)' : '#0f172a';
+            }});
+            filterCprTable();
+        }}
+
+        function filterCprTable() {{
+            const q = (document.getElementById('cpr-search-input')?.value || '').trim().toLowerCase();
+            const posFilter = document.getElementById('cpr-pos-filter')?.value || 'ALL';
+            document.querySelectorAll('#cpr-table-body tr.cpr-row').forEach(row => {{
+                const sym = row.getAttribute('data-sym') || '';
+                const isNarrow = row.getAttribute('data-narrow') === '1';
+                const band = row.getAttribute('data-band') || '';
+                const pos = row.getAttribute('data-pos') || '';
+
+                let show = true;
+                if (currentCprFilter === 'NARROW' && !isNarrow) show = false;
+                if (currentCprFilter === 'ULTRA' && band !== 'ULTRA_NARROW') show = false;
+                if (posFilter !== 'ALL' && pos !== posFilter) show = false;
+                if (q && !sym.includes(q)) show = false;
+
+                row.style.display = show ? '' : 'none';
+            }});
+        }}
+
         function switchTab(tabName) {{
             document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(content => content.classList.remove('active-content'));
@@ -3833,6 +4068,13 @@ def generate_dashboard(symbols):
                 localStorage.setItem('activeTab', 'options');
                 if (typeof loadOptionsOI === 'function') {{
                     loadOptionsOI();
+                }}
+            }} else if (tabName === 'cpr') {{
+                document.getElementById('btn-tab-cpr').classList.add('active');
+                document.getElementById('tab-cpr').classList.add('active-content');
+                localStorage.setItem('activeTab', 'cpr');
+                if (typeof filterCprTable === 'function') {{
+                    filterCprTable();
                 }}
             }} else if (tabName === 'gold') {{
                 document.getElementById('btn-tab-gold').classList.add('active');
