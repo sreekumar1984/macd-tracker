@@ -1333,6 +1333,7 @@ def run_eod_retrospective(date_str=None, force=False):
 def compute_cpr_for_symbols(conn, symbols):
     """Compute Central Pivot Range (CPR) and narrowband classification from macd_records."""
     cursor = conn.cursor()
+    # Only include real trading sessions where price moved (high_p > low_p)
     cursor.execute("""
         SELECT symbol,
                substr(timestamp, 1, 10) AS trade_date,
@@ -1345,6 +1346,7 @@ def compute_cpr_for_symbols(conn, symbols):
         FROM macd_records
         WHERE price IS NOT NULL AND price > 0
         GROUP BY symbol, trade_date
+        HAVING MAX(price) > MIN(price)
         ORDER BY symbol, trade_date ASC
     """)
     rows = cursor.fetchall()
@@ -1354,6 +1356,16 @@ def compute_cpr_for_symbols(conn, symbols):
             by_sym[sym] = []
         by_sym[sym].append((tdate, float(high_p), float(low_p), float(close_p)))
 
+    # Latest LTP per symbol (including today's latest tick if any)
+    cursor.execute("""
+        SELECT symbol, price
+        FROM macd_records
+        WHERE price IS NOT NULL AND price > 0
+        GROUP BY symbol
+        HAVING timestamp = MAX(timestamp)
+    """)
+    latest_ltp = {sym: float(p) for sym, p in cursor.fetchall()}
+
     results = []
     sym_set = set(symbols) if symbols else set(by_sym.keys())
     for sym in sorted(sym_set):
@@ -1361,7 +1373,7 @@ def compute_cpr_for_symbols(conn, symbols):
         if len(history) < 2:
             continue
         prev_date, h, l, c = history[-2]
-        ltp_date, _, _, ltp = history[-1]
+        ltp = latest_ltp.get(sym, history[-1][3])
 
         pp = (h + l + c) / 3.0
         bc = (h + l) / 2.0
@@ -1575,7 +1587,7 @@ def generate_dashboard(symbols):
     cpr_narrow_count = sum(1 for r in cpr_data if r["is_narrow"])
     cpr_ultra_count = sum(1 for r in cpr_data if r["band_type"] == "ULTRA_NARROW")
     cpr_rows_html = ""
-    for r in cpr_data:
+    for rank_idx, r in enumerate(cpr_data, start=1):
         if r["band_type"] == "ULTRA_NARROW":
             band_badge = '<span style="background:rgba(245,158,11,0.2);color:#fbbf24;border:1px solid rgba(245,158,11,0.45);padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;">🔥 ULTRA NARROW</span>'
         elif r["band_type"] == "NARROW":
@@ -1594,6 +1606,7 @@ def generate_dashboard(symbols):
 
         cpr_rows_html += (
             f'<tr class="cpr-row" data-sym="{r["symbol"].lower()}" data-band="{r["band_type"]}" data-narrow="{"1" if r["is_narrow"] else "0"}" data-pos="{r["position"]}">'
+            f'<td style="font-weight:700;color:#94a3b8;">#{rank_idx}</td>'
             f'<td style="font-weight:700;">{r["symbol"]}</td>'
             f'<td>₹{r["ltp"]:.2f}</td>'
             f'<td>₹{r["pp"]:.2f}</td>'
@@ -2828,6 +2841,7 @@ def generate_dashboard(symbols):
                     <table>
                         <thead>
                             <tr>
+                                <th>Rank</th>
                                 <th>Symbol</th>
                                 <th>LTP</th>
                                 <th>Pivot (PP)</th>
