@@ -6752,6 +6752,48 @@ def generate_dashboard(symbols):
     <div id="edge-meta-json" style="display:none;">{edge_meta_json_str}</div>
     <div id="gold-data-json" style="display:none;">{gold_payload_json_str}</div>
     <div id="algo70-data-json" style="display:none;">{algo70_json_str}</div>
+
+    <div id="oc-chat-box" style="position:fixed;bottom:20px;right:20px;width:360px;background:#0f172a;border:1px solid #334155;border-radius:10px;box-shadow:0 10px 25px rgba(0,0,0,0.45);overflow:hidden;z-index:9999;font-size:13px;color:#e2e8f0;">
+      <div onclick="var b=document.getElementById('oc-chat-body');b.style.display=b.style.display==='none'?'block':'none';" style="padding:10px 14px;background:#1e293b;font-weight:600;border-bottom:1px solid #334155;cursor:pointer;display:flex;justify-content:space-between;">
+        <span>F&O Option Chain Assistant</span><span style="color:#94a3b8;">▾</span>
+      </div>
+      <div id="oc-chat-body">
+        <div id="ocChatLog" style="height:220px;overflow-y:auto;padding:10px;">
+          <div style="color:#94a3b8;">Ask me: <i>"Analyse RELIANCE option chain"</i> or <i>"Show top bullish stocks"</i></div>
+        </div>
+        <div style="display:flex;gap:6px;padding:8px;border-top:1px solid #334155;background:#0f172a;">
+          <input id="ocChatInput" type="text" placeholder="Ask about any stock or NIFTY..." onkeydown="if(event.key==='Enter')sendOcChat()" style="flex:1;padding:6px 8px;border-radius:6px;border:1px solid #334155;background:#1e293b;color:#e2e8f0;outline:none;">
+          <button onclick="sendOcChat()" style="padding:6px 12px;border-radius:6px;border:none;background:#3b82f6;color:white;cursor:pointer;font-weight:600;">Ask</button>
+        </div>
+      </div>
+    </div>
+    <script>
+      async function sendOcChat() {{
+        const input = document.getElementById('ocChatInput');
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = '';
+        const log = document.getElementById('ocChatLog');
+        log.innerHTML += `<div style="margin:6px 0;color:#93c5fd;"><b>You:</b> ${{text}}</div>`;
+        log.innerHTML += `<div id="ocChatLoading" style="margin:6px 0;color:#94a3b8;"><i>Checking live option chain...</i></div>`;
+        log.scrollTop = log.scrollHeight;
+        try {{
+          const res = await fetch('http://127.0.0.1:8000/api/chat', {{
+            method: 'POST',
+            headers: {{'Content-Type': 'application/json'}},
+            body: JSON.stringify({{message: text}})
+          }});
+          const data = await res.json();
+          document.getElementById('ocChatLoading')?.remove();
+          const formatted = (data.reply || 'No response').replace(/\n/g, '<br>');
+          log.innerHTML += `<div style="margin:6px 0;padding:8px;background:#1e293b;border-radius:6px;">${{formatted}}</div>`;
+        }} catch (e) {{
+          document.getElementById('ocChatLoading')?.remove();
+          log.innerHTML += `<div style="margin:6px 0;color:#fca5a5;">Error contacting assistant on port 8000.</div>`;
+        }}
+        log.scrollTop = log.scrollHeight;
+      }}
+    </script>
 </body>
 </html>
 """
