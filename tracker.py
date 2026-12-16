@@ -155,6 +155,100 @@ class TrackerWebHandler(BaseHTTPRequestHandler):
             self.end_headers()
             with open(CONFIG_PATH, "rb") as f:
                 self.wfile.write(f.read())
+        elif parsed.path == '/api/index-range':
+            try:
+                import yfinance as yf
+                import pandas as pd
+                results = {}
+                for sym, ticker in [("NIFTY", "^NSEI"), ("BANKNIFTY", "^NSEBANK")]:
+                    df1d = yf.download(ticker, period="30d", interval="1d", progress=False)
+                    df15 = yf.download(ticker, period="5d", interval="15m", progress=False)
+                    if isinstance(df1d.columns, pd.MultiIndex):
+                        df1d.columns = df1d.columns.get_level_values(0)
+                    if isinstance(df15.columns, pd.MultiIndex):
+                        df15.columns = df15.columns.get_level_values(0)
+                    tr = pd.concat([
+                        df1d["High"] - df1d["Low"],
+                        (df1d["High"] - df1d["Close"].shift(1)).abs(),
+                        (df1d["Low"] - df1d["Close"].shift(1)).abs(),
+                    ], axis=1).max(axis=1)
+                    atr14 = float(tr.rolling(14).mean().iloc[-1])
+                    last = df1d.iloc[-1]
+                    spot = float(df15["Close"].iloc[-1]) if not df15.empty else float(last["Close"])
+                    day_low = float(last["Low"])
+                    day_high = float(last["High"])
+
+                    # Simple live strategy & recommendation
+                    ema12 = df15["Close"].ewm(span=12, adjust=False).mean()
+                    ema26 = df15["Close"].ewm(span=26, adjust=False).mean()
+                    macd_h = (ema12 - ema26) - (ema12 - ema26).ewm(span=9, adjust=False).mean()
+                    h_now = float(macd_h.iloc[-1]) if len(macd_h) else 0.0
+                    h_prev = float(macd_h.iloc[-2]) if len(macd_h) > 1 else 0.0
+
+                    # Check S5_INSIDEDAY_BLEED_PE (NIFTY) and MR3_0915_PANIC_BOUNCE_CE (both)
+                    prev_inside = False
+                    if len(df1d) >= 3:
+                        p1, p2 = df1d.iloc[-2], df1d.iloc[-3]
+                        prev_inside = (float(p1["High"]) < float(p2["High"])) and (float(p1["Low"]) > float(p2["Low"]))
+                    prev_close = float(df1d["Close"].iloc[-2]) if len(df1d) >= 2 else spot
+                    day_open = float(last["Open"])
+                    gap_pct = (day_open / prev_close - 1.0) * 100.0 if prev_close else 0.0
+                    bar_ret = ((spot / float(df15["Open"].iloc[-1])) - 1.0) * 100.0 if not df15.empty else 0.0
+
+                    if gap_pct <= -0.5 and bar_ret > 0.1:
+                        strat = "MR3_0915_PANIC_BOUNCE_CE"
+                        rec = "BUY CE (LONG)"
+                        sl = round(spot * 0.995, 2)
+                        t1 = round(spot * 1.0075, 2)
+                        t2 = round(spot * 1.010, 2)
+                    elif sym == "NIFTY" and prev_inside:
+                        strat = "S5_INSIDEDAY_BLEED_PE"
+                        rec = "BUY PE (SHORT)"
+                        sl = round(spot * 1.005, 2)
+                        t1 = round(spot * 0.9925, 2)
+                        t2 = round(spot * 0.990, 2)
+                    elif h_now > 0 and h_now > h_prev:
+                        strat = "ORB15_LONG" if sym == "NIFTY" else "ORB15_LONG / GOLDEN_RSI"
+                        rec = "BUY CE (LONG)"
+                        sl = round(spot * 0.995, 2)
+                        t1 = round(spot * 1.0075, 2)
+                        t2 = round(spot * 1.010, 2)
+                    elif h_now < 0 and h_now < h_prev:
+                        strat = "ORB15_SHORT"
+                        rec = "BUY PE (SHORT)"
+                        sl = round(spot * 1.005, 2)
+                        t1 = round(spot * 0.9925, 2)
+                        t2 = round(spot * 0.990, 2)
+                    else:
+                        strat = "RANGE_WATCH"
+                        rec = "WAIT / NEUTRAL"
+                        sl = round(spot - 0.5 * atr14, 2)
+                        t1 = round(spot + 0.5 * atr14, 2)
+                        t2 = round(spot + 0.7 * atr14, 2)
+
+                    results[sym] = {
+                        "spot": round(spot, 2),
+                        "atr14": round(atr14, 2),
+                        "start": round(spot - 0.7 * atr14, 2),
+                        "end": round(spot + 0.7 * atr14, 2),
+                        "intraday_low": round(day_low, 2),
+                        "intraday_high": round(day_high, 2),
+                        "strategy": strat,
+                        "recommendation": rec,
+                        "entry": round(spot, 2),
+                        "sl": sl,
+                        "t1": t1,
+                        "t2": t2,
+                        "as_of": str(df1d.index[-1].strftime("%Y-%m-%d")),
+                    }
+                payload = json.dumps({"ok": True, "data": results}).encode()
+            except Exception as e:
+                payload = json.dumps({"ok": False, "error": str(e)}).encode()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_cors_headers()
+            self.end_headers()
+            self.wfile.write(payload)
         elif parsed.path == '/force_fetch_status':
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')

@@ -2792,6 +2792,236 @@ def generate_dashboard(symbols):
         <button id="btn-tab-config" class="tab-btn" onclick="switchTab('config')">⚙️ Configuration</button>
         <button id="btn-tab-options" class="tab-btn" onclick="switchTab('options')">📈 Options OI</button>
         <button id="btn-tab-cpr" class="tab-btn" onclick="switchTab('cpr')">📐 Narrow CPR</button>
+        <button id="btn-tab-index" class="tab-btn" onclick="switchTab('index')">📊 Index Edge</button>
+    </div>
+
+    <!-- Tab: Index Edge (NIFTY & BANKNIFTY) -->
+    <div id="tab-index" class="tab-content">
+        <div class="container">
+            <div class="card" style="margin-bottom: 18px; border-left: 5px solid #38bdf8; background: linear-gradient(135deg, rgba(56,189,248,0.08), rgba(15,23,42,0.85));">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+                    <div>
+                        <div style="font-size:11px; text-transform:uppercase; letter-spacing:0.08em; color:#38bdf8; font-weight:700; margin-bottom:4px;">📊 Index Strategy Backtest (60 Trading Days • 15m)</div>
+                        <h2 style="margin-bottom:4px; font-size:19px;">NIFTY 50 (^NSEI) &amp; BANKNIFTY (^NSEBANK) — Predictability &amp; Edge</h2>
+                        <div style="font-size:13px; color:#cbd5e1;">Intraday simulation with <strong>SL = 0.5% / TP = 1.0%</strong> (EOD close fallback), typical-price VWAP proxy (since index cash volume is 0 in yfinance), and <code>prev_atr_pct &gt;= 0.4%</code>.</div>
+                    </div>
+                    <button id="btn-scan-index-range" onclick="scanIndexRange()" style="background:#0284c7; color:#fff; border:none; border-radius:8px; padding:10px 16px; font-weight:700; cursor:pointer; font-size:13px;">🔍 Scan Today's Range</button>
+                </div>
+                <div id="index-range-result" style="margin-top:12px; display:block; padding:12px; border-radius:8px; background:rgba(15,23,42,0.75); border:1px solid var(--border); font-size:13px;">
+                    <div style="color:#94a3b8; font-size:12px; margin-bottom:8px;">Auto-scans every 1 min. Appends a new timestamped entry only when the decision/recommendation changes.</div>
+                    <div id="index-range-history"></div>
+                </div>
+            </div>
+            <script>
+            const INDEX_RANGE_STORAGE_KEY = 'indexRangeHistory_v1';
+
+            function renderIndexRangeHistory() {{
+                const box = document.getElementById('index-range-history');
+                if (!box) return;
+                let history = [];
+                try {{
+                    history = JSON.parse(localStorage.getItem(INDEX_RANGE_STORAGE_KEY) || '[]');
+                }} catch (e) {{ history = []; }}
+                if (!history.length) {{
+                    box.innerHTML = '<span style="color:#94a3b8;">No scans yet. Click "Scan Range" or wait for the 5-min auto-scan.</span>';
+                    return;
+                }}
+                let html = '<table style="width:100%; border-collapse:collapse; font-size:12px;"><thead><tr style="border-bottom:1px solid var(--border); color:#94a3b8; text-align:left;"><th style="padding:6px;">Timestamp</th><th style="padding:6px;">Index</th><th style="padding:6px;">Strategy</th><th style="padding:6px;">Recommendation</th><th style="padding:6px;">Entry</th><th style="padding:6px;">SL</th><th style="padding:6px;">T1 / T2</th><th style="padding:6px;">Range (Start → End)</th></tr></thead><tbody>';
+                for (const row of history) {{
+                    const recColor = (row.recommendation || '').includes('CE') ? '#34d399' : ((row.recommendation || '').includes('PE') ? '#f87171' : '#fbbf24');
+                    html += `<tr style="border-bottom:1px solid rgba(148,163,184,0.12);">
+                        <td style="padding:6px; color:#94a3b8; white-space:nowrap;">${{row.ts}}</td>
+                        <td style="padding:6px; font-weight:700; color:#38bdf8;">${{row.sym}}</td>
+                        <td style="padding:6px; font-weight:600;">${{row.strategy || 'RANGE_WATCH'}}</td>
+                        <td style="padding:6px; font-weight:700; color:${{recColor}};">${{row.recommendation || 'WAIT'}}</td>
+                        <td style="padding:6px;">${{row.entry || row.spot}}</td>
+                        <td style="padding:6px; color:#f87171;">${{row.sl || '-'}}</td>
+                        <td style="padding:6px; color:#34d399;">${{row.t1 || '-'}} / ${{row.t2 || '-'}}</td>
+                        <td style="padding:6px; color:#cbd5e1;">${{row.start}} &rarr; ${{row.end}}</td>
+                    </tr>`;
+                }}
+                html += '</tbody></table>';
+                box.innerHTML = html;
+            }}
+
+            async function scanIndexRange() {{
+                const btn = document.getElementById('btn-scan-index-range');
+                if (btn) {{
+                    btn.disabled = true;
+                    btn.textContent = '⏳ Scanning...';
+                }}
+                try {{
+                    const apiBase = (window.location.protocol === 'file:') ? 'http://localhost:8080' : '';
+                    const res = await fetch(apiBase + '/api/index-range');
+                    const json = await res.json();
+                    if (!json.ok) throw new Error(json.error || 'Scan failed');
+                    const nowTs = new Date().toLocaleString('en-IN', {{ hour12: false }});
+                    let history = [];
+                    try {{
+                        history = JSON.parse(localStorage.getItem(INDEX_RANGE_STORAGE_KEY) || '[]');
+                    }} catch (e) {{ history = []; }}
+                    const newRows = [];
+                    for (const [sym, info] of Object.entries(json.data)) {{
+                        const prevForSym = history.find(r => r.sym === sym);
+                        if (prevForSym && prevForSym.recommendation === info.recommendation && prevForSym.strategy === info.strategy) {{
+                            continue;
+                        }}
+                        newRows.push({{
+                            ts: nowTs,
+                            sym: sym,
+                            spot: info.spot,
+                            atr14: info.atr14,
+                            start: info.start,
+                            end: info.end,
+                            strategy: info.strategy,
+                            recommendation: info.recommendation,
+                            entry: info.entry,
+                            sl: info.sl,
+                            t1: info.t1,
+                            t2: info.t2,
+                            intraday_low: info.intraday_low,
+                            intraday_high: info.intraday_high
+                        }});
+                    }}
+                    if (newRows.length > 0) {{
+                        history = newRows.concat(history);
+                        localStorage.setItem(INDEX_RANGE_STORAGE_KEY, JSON.stringify(history));
+                        renderIndexRangeHistory();
+                    }}
+                }} catch (err) {{
+                    console.error('Index range scan error:', err);
+                    const box = document.getElementById('index-range-history');
+                    if (box) box.innerHTML = `<div style="color:#f87171; padding:8px;">Scan failed: ${{err.message}}</div>` + box.innerHTML;
+                }} finally {{
+                    if (btn) {{
+                        btn.disabled = false;
+                        btn.textContent = "🔍 Scan Today's Range";
+                    }}
+                }}
+            }}
+
+            renderIndexRangeHistory();
+            setInterval(scanIndexRange, 60 * 1000);
+            </script>
+
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(420px, 1fr)); gap:16px; margin-bottom:18px;">
+                <div class="card">
+                    <h3 style="margin-bottom:10px; color:#38bdf8;">NIFTY 50 (^NSEI)</h3>
+                    <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                        <thead>
+                            <tr style="border-bottom:1px solid var(--border); color:#94a3b8; text-align:left;">
+                                <th style="padding:8px 6px;">Strategy</th>
+                                <th style="padding:8px 6px;">Trades</th>
+                                <th style="padding:8px 6px;">Win Rate</th>
+                                <th style="padding:8px 6px;">Avg</th>
+                                <th style="padding:8px 6px;">Total</th>
+                                <th style="padding:8px 6px;">PF</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr style="border-bottom:1px solid rgba(148,163,184,0.12); background:rgba(16,185,129,0.08);">
+                                <td style="padding:8px 6px; font-weight:700; color:#34d399;">ORB15_SHORT ★</td>
+                                <td style="padding:8px 6px;">14</td>
+                                <td style="padding:8px 6px; font-weight:700;">64.3% (9/14)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.18%</td>
+                                <td style="padding:8px 6px; color:#34d399;">+2.49%</td>
+                                <td style="padding:8px 6px; font-weight:700;">2.50</td>
+                            </tr>
+                            <tr style="border-bottom:1px solid rgba(148,163,184,0.12); background:rgba(16,185,129,0.08);">
+                                <td style="padding:8px 6px; font-weight:700; color:#34d399;">SNIPER_LONG ★</td>
+                                <td style="padding:8px 6px;">10</td>
+                                <td style="padding:8px 6px; font-weight:700;">60.0% (6/10)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.24%</td>
+                                <td style="padding:8px 6px; color:#34d399;">+2.43%</td>
+                                <td style="padding:8px 6px; font-weight:700;">2.59</td>
+                            </tr>
+                            <tr style="border-bottom:1px solid rgba(148,163,184,0.12);">
+                                <td style="padding:8px 6px; font-weight:600;">ORB15_LONG ★</td>
+                                <td style="padding:8px 6px;">23</td>
+                                <td style="padding:8px 6px;">56.5% (13/23)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.17%</td>
+                                <td style="padding:8px 6px; color:#34d399; font-weight:700;">+3.87%</td>
+                                <td style="padding:8px 6px;">1.97</td>
+                            </tr>
+                            <tr style="border-bottom:1px solid rgba(148,163,184,0.12);">
+                                <td style="padding:8px 6px;">GOLDEN_RSI_LONG</td>
+                                <td style="padding:8px 6px;">20</td>
+                                <td style="padding:8px 6px;">60.0% (12/20)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.11%</td>
+                                <td style="padding:8px 6px; color:#34d399;">+2.26%</td>
+                                <td style="padding:8px 6px;">1.66</td>
+                            </tr>
+                            <tr>
+                                <td style="padding:8px 6px;">TRIPLE_MACD_LONG</td>
+                                <td style="padding:8px 6px;">4</td>
+                                <td style="padding:8px 6px;">75.0% (3/4)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.15%</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.59%</td>
+                                <td style="padding:8px 6px;">2.19</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+
+                <div class="card">
+                    <h3 style="margin-bottom:10px; color:#a78bfa;">BANKNIFTY (^NSEBANK)</h3>
+                    <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                        <thead>
+                            <tr style="border-bottom:1px solid var(--border); color:#94a3b8; text-align:left;">
+                                <th style="padding:8px 6px;">Strategy</th>
+                                <th style="padding:8px 6px;">Trades</th>
+                                <th style="padding:8px 6px;">Win Rate</th>
+                                <th style="padding:8px 6px;">Avg</th>
+                                <th style="padding:8px 6px;">Total</th>
+                                <th style="padding:8px 6px;">PF</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <tr style="border-bottom:1px solid rgba(148,163,184,0.12); background:rgba(16,185,129,0.08);">
+                                <td style="padding:8px 6px; font-weight:700; color:#34d399;">ORB15_LONG ★</td>
+                                <td style="padding:8px 6px;">22</td>
+                                <td style="padding:8px 6px; font-weight:700;">59.1% (13/22)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.10%</td>
+                                <td style="padding:8px 6px; color:#34d399;">+2.16%</td>
+                                <td style="padding:8px 6px; font-weight:700;">1.51</td>
+                            </tr>
+                            <tr style="border-bottom:1px solid rgba(148,163,184,0.12); background:rgba(16,185,129,0.08);">
+                                <td style="padding:8px 6px; font-weight:700; color:#34d399;">GOLDEN_RSI_LONG ★</td>
+                                <td style="padding:8px 6px;">19</td>
+                                <td style="padding:8px 6px;">52.6% (10/19)</td>
+                                <td style="padding:8px 6px; color:#34d399; font-weight:700;">+0.16%</td>
+                                <td style="padding:8px 6px; color:#34d399; font-weight:700;">+3.12%</td>
+                                <td style="padding:8px 6px; font-weight:700;">1.74</td>
+                            </tr>
+                            <tr style="border-bottom:1px solid rgba(148,163,184,0.12);">
+                                <td style="padding:8px 6px;">ORB15_SHORT</td>
+                                <td style="padding:8px 6px;">12</td>
+                                <td style="padding:8px 6px;">58.3% (7/12)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.07%</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.83%</td>
+                                <td style="padding:8px 6px;">1.40</td>
+                            </tr>
+                            <tr style="border-bottom:1px solid rgba(148,163,184,0.12);">
+                                <td style="padding:8px 6px;">SNIPER_LONG</td>
+                                <td style="padding:8px 6px;">6</td>
+                                <td style="padding:8px 6px;">50.0% (3/6)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.06%</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.36%</td>
+                                <td style="padding:8px 6px;">1.24</td>
+                            </tr>
+                            <tr>
+                                <td style="padding:8px 6px;">TRIPLE_MACD_LONG</td>
+                                <td style="padding:8px 6px;">3</td>
+                                <td style="padding:8px 6px;">33.3% (1/3)</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.04%</td>
+                                <td style="padding:8px 6px; color:#34d399;">+0.11%</td>
+                                <td style="padding:8px 6px;">1.12</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
     </div>
 
     <!-- Tab: Narrow CPR Scanner -->
@@ -4090,6 +4320,10 @@ def generate_dashboard(symbols):
                 if (typeof filterCprTable === 'function') {{
                     filterCprTable();
                 }}
+            }} else if (tabName === 'index') {{
+                document.getElementById('btn-tab-index').classList.add('active');
+                document.getElementById('tab-index').classList.add('active-content');
+                localStorage.setItem('activeTab', 'index');
             }} else if (tabName === 'gold') {{
                 document.getElementById('btn-tab-gold').classList.add('active');
                 document.getElementById('tab-gold').classList.add('active-content');

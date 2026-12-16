@@ -67,11 +67,18 @@ BEAR_SNIPER_MAX_BREADTH = 45.0
 BEAR_SNIPER_GAP_MIN = -1.5
 BEAR_SNIPER_GAP_MAX = 1.0
 
-EXCLUDED_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
+EXCLUDED_INDICES = {"FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
+
+INDEX_YF_MAP = {
+    "NIFTY": "^NSEI",
+    "BANKNIFTY": "^NSEBANK",
+}
 
 
 def _tv_to_yf(sym: str) -> str:
     clean = sym[4:] if sym.startswith("NSE:") else sym
+    if clean in INDEX_YF_MAP:
+        return INDEX_YF_MAP[clean]
     return f"{clean.replace('_', '-')}.NS"
 
 
@@ -1160,6 +1167,9 @@ def compute_dashboard_edge_payload(watchlist, conn, force_refresh: bool = False)
         d15["cum_pv"] = (tp * d15["Volume"]).groupby(d15["date"]).cumsum()
         d15["cum_vol"] = d15["Volume"].groupby(d15["date"]).cumsum()
         d15["vwap"] = d15["cum_pv"] / d15["cum_vol"].replace(0, np.nan)
+        _tp = (d15["High"] + d15["Low"] + d15["Close"]) / 3.0
+        tp_vwap = _tp.groupby(d15["date"]).expanding().mean().reset_index(level=0, drop=True)
+        d15["vwap"] = d15["vwap"].fillna(tp_vwap)
         d15["vwap_dist"] = ((d15["Close"] - d15["vwap"]) / d15["vwap"].replace(0, np.nan)) * 100.0
 
         d15["tod_cumvol_med15"] = d15.groupby("hhmm")["cum_vol"].transform(
