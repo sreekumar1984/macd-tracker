@@ -1082,6 +1082,7 @@ def run_action_scanner_loop():
                         DATA_UPDATED_EVENT.set()
 
                 LAST_ACTION_SCANNER_STATE = new_state
+                print(f"⚡ 1m Action Scanner tick ({datetime.now(IST).strftime('%H:%M:%S')} IST): {len(new_state)} 70%+ signals")
         except Exception as e:
             print(f"⚠️ Error in 1m Action Scanner loop: {e}")
         time.sleep(60)

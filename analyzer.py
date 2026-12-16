@@ -2827,22 +2827,31 @@ def generate_dashboard(symbols):
                     box.innerHTML = '<span style="color:#94a3b8;">No scans yet. Click "Scan Range" or wait for the 5-min auto-scan.</span>';
                     return;
                 }}
-                let html = '<table style="width:100%; border-collapse:collapse; font-size:12px;"><thead><tr style="border-bottom:1px solid var(--border); color:#94a3b8; text-align:left;"><th style="padding:6px;">Timestamp</th><th style="padding:6px;">Index</th><th style="padding:6px;">Strategy</th><th style="padding:6px;">Recommendation</th><th style="padding:6px;">Entry</th><th style="padding:6px;">SL</th><th style="padding:6px;">T1 / T2</th><th style="padding:6px;">Range (Start → End)</th></tr></thead><tbody>';
-                for (const row of history) {{
-                    const recColor = (row.recommendation || '').includes('CE') ? '#34d399' : ((row.recommendation || '').includes('PE') ? '#f87171' : '#fbbf24');
-                    html += `<tr style="border-bottom:1px solid rgba(148,163,184,0.12);">
-                        <td style="padding:6px; color:#94a3b8; white-space:nowrap;">${{row.ts}}</td>
-                        <td style="padding:6px; font-weight:700; color:#38bdf8;">${{row.sym}}</td>
-                        <td style="padding:6px; font-weight:600;">${{row.strategy || 'RANGE_WATCH'}}</td>
-                        <td style="padding:6px; font-weight:700; color:${{recColor}};">${{row.recommendation || 'WAIT'}}</td>
-                        <td style="padding:6px;">${{row.entry || row.spot}}</td>
-                        <td style="padding:6px; color:#f87171;">${{row.sl || '-'}}</td>
-                        <td style="padding:6px; color:#34d399;">${{row.t1 || '-'}} / ${{row.t2 || '-'}}</td>
-                        <td style="padding:6px; color:#cbd5e1;">${{row.start}} &rarr; ${{row.end}}</td>
-                    </tr>`;
-                }}
-                html += '</tbody></table>';
-                box.innerHTML = html;
+                const buildPane = (title, rows) => {{
+                    let pane = `<div style="background:rgba(15,23,42,0.65); border:1px solid var(--border); border-radius:8px; padding:10px; overflow-x:auto;">
+                        <div style="font-size:13px; font-weight:800; color:#38bdf8; margin-bottom:8px;">${{title}}</div>`;
+                    if (!rows.length) {{
+                        return pane + '<div style="color:#94a3b8; font-size:12px;">No scans yet.</div></div>';
+                    }}
+                    pane += '<table style="width:100%; border-collapse:collapse; font-size:12px;"><thead><tr style="border-bottom:1px solid var(--border); color:#94a3b8; text-align:left;"><th style="padding:6px;">Time</th><th style="padding:6px;">Strategy</th><th style="padding:6px;">Rec</th><th style="padding:6px;">Entry</th><th style="padding:6px;">SL</th><th style="padding:6px;">T1 / T2</th><th style="padding:6px;">Range</th></tr></thead><tbody>';
+                    for (const row of rows) {{
+                        const recColor = (row.recommendation || '').includes('CE') ? '#34d399' : ((row.recommendation || '').includes('PE') ? '#f87171' : '#fbbf24');
+                        pane += `<tr style="border-bottom:1px solid rgba(148,163,184,0.12);">
+                            <td style="padding:6px; color:#94a3b8; white-space:nowrap;">${{row.ts}}</td>
+                            <td style="padding:6px; font-weight:600;">${{row.strategy || 'RANGE_WATCH'}}</td>
+                            <td style="padding:6px; font-weight:700; color:${{recColor}};">${{row.recommendation || 'WAIT'}}</td>
+                            <td style="padding:6px;">${{row.entry || row.spot}}</td>
+                            <td style="padding:6px; color:#f87171;">${{row.sl || '-'}}</td>
+                            <td style="padding:6px; color:#34d399;">${{row.t1 || '-'}} / ${{row.t2 || '-'}}</td>
+                            <td style="padding:6px; color:#cbd5e1;">${{row.start}} &rarr; ${{row.end}}</td>
+                        </tr>`;
+                    }}
+                    pane += '</tbody></table></div>';
+                    return pane;
+                }};
+                const bnfRows = history.filter(r => (r.sym || '').toUpperCase().includes('BANKNIFTY') || (r.sym || '').toUpperCase().includes('NSEBANK'));
+                const niftyRows = history.filter(r => !((r.sym || '').toUpperCase().includes('BANKNIFTY') || (r.sym || '').toUpperCase().includes('NSEBANK')));
+                box.innerHTML = `<div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(460px, 1fr)); gap:14px;">${{buildPane('🏦 BANKNIFTY (^NSEBANK)', bnfRows)}}${{buildPane('📈 NIFTY 50 (^NSEI)', niftyRows)}}</div>`;
             }}
 
             async function scanIndexRange() {{
