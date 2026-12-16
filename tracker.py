@@ -155,6 +155,18 @@ class TrackerWebHandler(BaseHTTPRequestHandler):
             self.end_headers()
             with open(CONFIG_PATH, "rb") as f:
                 self.wfile.write(f.read())
+        elif parsed.path == '/api/notifications':
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+            self.send_cors_headers()
+            self.end_headers()
+            notif_file = os.path.join(BASE_DIR, "notifications_log.json")
+            if os.path.exists(notif_file):
+                with open(notif_file, "rb") as f:
+                    self.wfile.write(f.read())
+            else:
+                self.wfile.write(b"[]")
         elif parsed.path == '/api/index-range':
             try:
                 import yfinance as yf
@@ -813,8 +825,53 @@ def run_dashboard_generator_loop():
             print(f"Error in dashboard generator loop: {e}")
             time.sleep(5)
 
+def _log_notification(title: str, body: str):
+    """Persist notification to notifications_log.json (newest first, max 200)."""
+    try:
+        notif_file = os.path.join(BASE_DIR, "notifications_log.json")
+        entries = []
+        if os.path.exists(notif_file):
+            with open(notif_file, "r", encoding="utf-8") as f:
+                entries = json.load(f)
+                if not isinstance(entries, list):
+                    entries = []
+        entries.insert(0, {
+            "ts": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "title": title,
+            "body": body,
+        })
+        entries = entries[:200]
+        with open(notif_file, "w", encoding="utf-8") as f:
+            json.dump(entries, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def _notify_telegram(title: str, body: str):
+    """Best-effort Telegram notification using config.json or env vars."""
+    try:
+        cfg = load_config()
+        token = cfg.get("telegram_bot_token") or os.environ.get("TELEGRAM_BOT_TOKEN")
+        chat_id = cfg.get("telegram_chat_id") or os.environ.get("TELEGRAM_CHAT_ID")
+        if not token or not chat_id:
+            return
+        import urllib.request
+        payload = json.dumps({"chat_id": chat_id, "text": f"{title}\n{body}"}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=5)
+    except Exception:
+        pass
+
+
 def _notify_macos(title: str, body: str):
-    """Non-blocking best-effort desktop notification on macOS."""
+    """Non-blocking best-effort desktop notification on macOS (plus log + Telegram)."""
+    _log_notification(title, body)
+    _notify_telegram(title, body)
     try:
         t_clean = title.replace('"', "'")
         b_clean = body.replace('"', "'")
@@ -965,6 +1022,71 @@ def run_scheduler_loop():
             print(f"Error in tracking loop: {e}")
             time.sleep(10)
 
+LAST_ACTION_SCANNER_STATE = {}
+
+
+def run_action_scanner_loop():
+    """Scan Action Scanner every 1 minute during market hours and notify on skill updates or direction changes."""
+    global LAST_ACTION_SCANNER_STATE
+    import decoder_panel
+
+    while True:
+        try:
+            config = load_config()
+            if config.get("tracking_active", True) and is_market_hours():
+                with DB_WRITE_LOCK:
+                    conn = db_manager.sqlite3.connect(db_manager.DB_PATH)
+                    _, algo70_json_str = decoder_panel.render_decoder_and_payload(symbols=WATCHLIST, conn=conn)
+                    conn.close()
+
+                items = json.loads(algo70_json_str or "[]")
+                new_state = {}
+                for item in items:
+                    sym = item.get("symbol")
+                    if not sym:
+                        continue
+                    new_state[sym] = {
+                        "direction": item.get("direction"),
+                        "archetype": item.get("archetype"),
+                        "action_mode": item.get("action_mode"),
+                        "skill_confirmed": item.get("skill_confirmed"),
+                    }
+
+                if LAST_ACTION_SCANNER_STATE:
+                    changed = False
+                    for sym, cur in new_state.items():
+                        prev = LAST_ACTION_SCANNER_STATE.get(sym)
+                        if prev is None:
+                            changed = True
+                            _notify_macos(
+                                f"⚡ {sym} Skill Updated",
+                                f"New {cur['direction']} | {cur['archetype']} ({cur['action_mode']})",
+                            )
+                        elif prev["direction"] != cur["direction"]:
+                            changed = True
+                            _notify_macos(
+                                f"🔄 {sym} Direction Changed",
+                                f"{prev['direction']} → {cur['direction']} | {cur['archetype']} ({cur['action_mode']})",
+                            )
+                        elif (
+                            prev["archetype"] != cur["archetype"]
+                            or prev["action_mode"] != cur["action_mode"]
+                            or prev["skill_confirmed"] != cur["skill_confirmed"]
+                        ):
+                            changed = True
+                            _notify_macos(
+                                f"⚡ {sym} Skill Updated",
+                                f"{cur['direction']} | {cur['archetype']} ({cur['action_mode']})",
+                            )
+                    if changed:
+                        DATA_UPDATED_EVENT.set()
+
+                LAST_ACTION_SCANNER_STATE = new_state
+        except Exception as e:
+            print(f"⚠️ Error in 1m Action Scanner loop: {e}")
+        time.sleep(60)
+
+
 def main():
     print("==========================================================")
     print("🚀 F&O MACD MOMENTUM TRACKER DAEMON")
@@ -989,6 +1111,11 @@ def main():
     scheduler_thread = threading.Thread(target=run_scheduler_loop, daemon=True)
     scheduler_thread.start()
     print("⏰ Periodic Scheduler running in background thread.")
+
+    # Start 1-minute Action Scanner loop in a background thread
+    action_scanner_thread = threading.Thread(target=run_action_scanner_loop, daemon=True)
+    action_scanner_thread.start()
+    print("⚡ 1-Minute Action Scanner running in background thread.")
     
     print("Press Ctrl+C to stop the daemon.\n")
     

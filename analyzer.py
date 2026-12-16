@@ -2786,6 +2786,7 @@ def generate_dashboard(symbols):
         <button id="btn-tab-sniper" class="tab-btn" onclick="switchTab('sniper')">🔭 Morning Sniper</button>
         <button id="btn-tab-edge" class="tab-btn" onclick="switchTab('edge')">🎯 Edge Scanner</button>
         <button id="btn-tab-decoder" class="tab-btn" onclick="switchTab('decoder')">⚡ Action Scanner</button>
+        <button id="btn-tab-notifications" class="tab-btn" onclick="switchTab('notifications')">🔔 Notifications</button>
         <button id="btn-tab-retro" class="tab-btn" onclick="switchTab('retro')">🔍 EOD Retrospection</button>
         <button id="btn-tab-ai" class="tab-btn" onclick="switchTab('ai')">🤖 AI Optimizer</button>
         <button id="btn-tab-logs" class="tab-btn" onclick="switchTab('logs')">📝 System Logs</button>
@@ -4073,6 +4074,33 @@ def generate_dashboard(symbols):
     <div id="tab-decoder" class="tab-content">
         {decoder_html}
     </div>
+
+    <!-- Tab: Notifications History -->
+    <div id="tab-notifications" class="tab-content">
+        <div class="card" style="max-width: 1100px; margin: 0 auto;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+                <div>
+                    <h2 style="margin:0 0 4px 0;">🔔 Notifications History</h2>
+                    <div style="font-size:12px; color:#94a3b8;">All desktop alerts (Skill Updates, Direction Changes, Morning Sniper, Pre-Market Radar)</div>
+                </div>
+                <button type="button" onclick="loadNotifications()" class="btn-reset-filters" style="padding:6px 12px; font-size:12px;">🔄 Refresh</button>
+            </div>
+            <div class="table-wrap" style="max-height: 640px;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th style="width:170px;">Time (IST)</th>
+                            <th style="width:260px;">Title</th>
+                            <th>Details</th>
+                        </tr>
+                    </thead>
+                    <tbody id="notifications-tbody">
+                        <tr><td colspan="3" style="text-align:center; color:#94a3b8; padding:20px;">Loading notifications...</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
     
     <!-- Tab 2: Configurations Panel -->
     <div id="tab-config" class="tab-content">
@@ -4382,6 +4410,13 @@ def generate_dashboard(symbols):
                 if (typeof filterActionScanner === 'function') {{
                     filterActionScanner();
                 }}
+            }} else if (tabName === 'notifications') {{
+                document.getElementById('btn-tab-notifications').classList.add('active');
+                document.getElementById('tab-notifications').classList.add('active-content');
+                localStorage.setItem('activeTab', 'notifications');
+                if (typeof loadNotifications === 'function') {{
+                    loadNotifications();
+                }}
             }} else if (tabName === 'logs') {{
                 document.getElementById('btn-tab-logs').classList.add('active');
                 document.getElementById('tab-logs').classList.add('active-content');
@@ -4393,6 +4428,27 @@ def generate_dashboard(symbols):
             }}
         }}
         
+        async function loadNotifications() {{
+            const tbody = document.getElementById('notifications-tbody');
+            if (!tbody) return;
+            try {{
+                const res = await fetch('/api/notifications');
+                const items = await res.json();
+                if (!Array.isArray(items) || items.length === 0) {{
+                    tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; color:#94a3b8; padding:20px;">No notifications recorded yet.</td></tr>';
+                    return;
+                }}
+                tbody.innerHTML = items.map(n => {{
+                    const ts = (n.ts || '').replace(/</g, '&lt;');
+                    const title = (n.title || '').replace(/</g, '&lt;');
+                    const body = (n.body || '').replace(/</g, '&lt;');
+                    return `<tr><td style="font-size:12px; color:#94a3b8; white-space:nowrap;">${{ts}}</td><td style="font-size:12px; font-weight:700; color:#fff;">${{title}}</td><td style="font-size:12px; color:#cbd5e1;">${{body}}</td></tr>`;
+                }}).join('');
+            }} catch (e) {{
+                tbody.innerHTML = '<tr><td colspan="3" style="text-align:center; color:#f87171; padding:20px;">Failed to load notifications.</td></tr>';
+            }}
+        }}
+
         function toggleCollapse(dateId) {{
             const content = document.getElementById('content-' + dateId);
             const arrow = document.getElementById('arrow-' + dateId);
