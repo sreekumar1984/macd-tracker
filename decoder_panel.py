@@ -1281,6 +1281,28 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
             eod_tag = "PENDING"
             eod_badge = f'<span class="badge" style="background:rgba(100,116,139,0.22); color:#cbd5e1; border:1px solid #64748b; font-size:11px;">{html.escape(x["eod_label"])}</span>'
 
+        if x.get("tp_pct") is not None:
+            pred_sign = "+" if x["direction"] == "CE" else "-"
+            pred_col = "#34d399" if x["direction"] == "CE" else "#f87171"
+            pred_val = f"{pred_sign}{float(x['tp_pct']):.2f}%"
+            pred_sub = f"Target ₹{_fmt(x.get('tp_px'), '', 2)}"
+        else:
+            pred_sign = "+" if x["direction"] == "CE" else "-"
+            pred_col = "#34d399" if x["direction"] == "CE" else "#f87171"
+            pred_val = f"{pred_sign}1.00%+"
+            pred_sub = "Trail 15:15 EOD"
+
+        ach_val = x.get("today_pnl")
+        if ach_val is not None:
+            ach_col = "#34d399" if ach_val >= 0 else "#f87171"
+            if x.get("tp_pct") and float(x["tp_pct"]) > 0:
+                prog_pct = max(0.0, min(100.0, (ach_val / float(x["tp_pct"])) * 100.0))
+                ach_html = f'<span style="font-size:10px; color:{ach_col}; font-weight:600;">Achieved: {ach_val:+.2f}% ({prog_pct:.0f}%)</span>'
+            else:
+                ach_html = f'<span style="font-size:10px; color:{ach_col}; font-weight:600;">Achieved: {ach_val:+.2f}%</span>'
+        else:
+            ach_html = '<span style="font-size:10px; color:#64748b;">Achieved: &mdash;</span>'
+
         init_style = "" if x["proven70"] else ' style="display:none;"'
         rows_html += f"""
         <tr class="action-scan-row" data-sym="{html.escape(x['symbol'])}" data-dir="{html.escape(x['direction'])}" data-mode="{html.escape(x['action_mode'])}" data-bucket="{html.escape(x['bucket'])}" data-conf="{x['skill_confirmed']}" data-p70="{1 if x['proven70'] else 0}" data-eod="{eod_tag}"{init_style}>
@@ -1288,6 +1310,7 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
             <td>{st_badge}<br>{conf_html}</td>
             <td style="font-size:11px; white-space:normal; min-width:170px;">{dir_badge}<br><strong style="color:#fff;">{html.escape(x['action_call'])}</strong><br><span style="font-size:10px; color:#93c5fd;">{html.escape(x['oi_tag'])} &bull; {html.escape(x['vol_tag'])}</span></td>
             <td style="font-size:12px;">Entry: <strong style="color:#fff;">₹{_fmt(x['ref_px'], '', 2)}</strong><br><span style="font-size:10px; color:#93c5fd;">Live: ₹{_fmt(x['live_px'], '', 2)} ({pnl_html})</span></td>
+            <td style="font-size:12px;"><strong style="color:{pred_col}; font-size:13px;">{pred_val}</strong><br><span style="font-size:10px; color:#9ca3af;">{pred_sub}</span><br>{ach_html}</td>
             <td style="font-size:12px;"><span style="color:#f87171;">SL: ₹{_fmt(x['sl_px'], '', 2)}</span><br><span style="color:#34d399;">50%@+1%: ₹{_fmt(x['p1_px'], '', 2)} | TP: {tp_str}</span></td>
             <td style="font-size:11px; white-space:normal; min-width:225px;"><strong style="color:#fff;">{html.escape(x['archetype'])}</strong><br><code>{html.escape(x['rule'])}</code><br><span style="color:#fcd34d;">Match: {html.escape(x['cond_vals'])}</span></td>
             <td style="font-size:12px; white-space:normal;">{proof_badge}60d: <strong style="color:{wr_col};">{x['st60_wr']}% &rarr; {x['st60_pwr']}%</strong><br><span style="font-size:10px; color:#9ca3af;">n={x['st60_n']} | PF={x['st60_pf']}</span></td>
@@ -1386,6 +1409,7 @@ def render_decoder_and_payload(symbols: Optional[List[str]] = None, conn: Any = 
                             <th>Signal &amp; Confluence</th>
                             <th>Recommended Skill Action</th>
                             <th>Entry &amp; Live ₹</th>
+                            <th>Predicted %</th>
                             <th>SL &amp; Targets (Part+BE)</th>
                             <th>Fulfilled Condition &amp; Live Match</th>
                             <th>Proven Win Rate</th>
