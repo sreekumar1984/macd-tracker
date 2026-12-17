@@ -623,6 +623,23 @@ def calculate_45m_macd_batch(watchlist):
             
     return results
 
+def _fetch_quantsapp_live_map() -> dict:
+    """Fetch live F&O price/change snapshot from local Quantsapp service (port 8000)."""
+    try:
+        resp = requests.get("http://localhost:8000/api/options-oi", timeout=2)
+        if resp.status_code == 200:
+            payload = resp.json()
+            if not payload.get("demo_mode"):
+                return {
+                    f"NSE:{row['symbol']}": row
+                    for row in payload.get("data", [])
+                    if row.get("symbol")
+                }
+    except Exception:
+        pass
+    return {}
+
+
 def poll_and_save(watchlist, force=False):
     with DB_WRITE_LOCK:
         return _poll_and_save_impl(watchlist, force)
