@@ -1025,7 +1025,9 @@ def _scan_all_futures_live(symbols: Optional[List[str]], conn: Any, dossier_look
         -float(x["dos_oos_pf"] if x["dos_oos_pf"] is not None else x["st60_pf"]),
     ))
 
-    asof_str = f"{live_date or base['latest_1d'] or base['latest_15m']} {live_hhmm}".strip()
+    asof_date = live_date or base['latest_1d'] or base['latest_15m'] or now_ist.strftime("%Y-%m-%d")
+    asof_time = live_hhmm or now_ist.strftime("%H:%M")
+    asof_str = f"{asof_date} {asof_time} IST".strip()
     return {
         "error": None,
         "items": items,
