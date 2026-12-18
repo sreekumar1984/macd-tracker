@@ -749,6 +749,21 @@ def apply_adaptive_filter(alert, config):
         if not passed:
             alert["severity"] = "LOW_CONVICTION"
             alert["message"] = alert["message"] + f" [Low Conviction - AI Suppressed ({rule_source})]"
+
+    if alert_type in ("BULLISH_CROSSOVER", "MACD_INCREASE", "HISTOGRAM_ACCELERATING", "MOMENTUM_START") and alert.get("severity") != "LOW_CONVICTION":
+        macd_45 = alert.get("macd_45")
+        macd_hist_day = alert.get("macd_hist_day")
+        rsi = alert.get("rsi")
+        pcr = alert.get("pcr")
+        fut_oi_chg = alert.get("futures_oi_change_pct")
+        day_chg = alert.get("day_change")
+
+        if macd_45 is not None and macd_45 < 0 and macd_hist_day is not None and macd_hist_day < 0 and (rsi is None or rsi < 48):
+            alert["severity"] = "LOW_CONVICTION"
+            alert["message"] = alert["message"] + " [Low Conviction - HTF Bearish Guardrail]"
+        elif pcr is not None and pcr < 0.70 and fut_oi_chg is not None and fut_oi_chg < 0 and day_chg is not None and day_chg < -1.0:
+            alert["severity"] = "LOW_CONVICTION"
+            alert["message"] = alert["message"] + " [Low Conviction - Selling Pressure Guardrail]"
     return alert
 
 def tag_high_probability_big_mover(alert):
@@ -1198,6 +1213,17 @@ def run_eod_retrospective(date_str=None, force=False):
                 
             eod_price, eod_vol, eod_avg_vol, eod_hist, eod_rsi, eod_pcr = eod_row
             
+            # Check if intraday target (+/-1.0%) was achieved after the alert
+            cursor.execute("""
+                SELECT MAX(price), MIN(price) FROM macd_records
+                WHERE symbol = ? AND timestamp LIKE ? AND timestamp >= ?
+            """, (symbol, f"{eval_date}%", alert_time))
+            ext_row = cursor.fetchone()
+            max_after = ext_row[0] if ext_row and ext_row[0] is not None else eod_price
+            min_after = ext_row[1] if ext_row and ext_row[1] is not None else eod_price
+            max_pct = ((max_after - signal_price) / signal_price) * 100 if signal_price else 0.0
+            min_pct = ((min_after - signal_price) / signal_price) * 100 if signal_price else 0.0
+
             # Calculate percentage change
             pct_change = ((eod_price - signal_price) / signal_price) * 100
             
@@ -2786,6 +2812,7 @@ def generate_dashboard(symbols):
         <button id="btn-tab-sniper" class="tab-btn" onclick="switchTab('sniper')">🔭 Morning Sniper</button>
         <button id="btn-tab-edge" class="tab-btn" onclick="switchTab('edge')">🎯 Edge Scanner</button>
         <button id="btn-tab-decoder" class="tab-btn" onclick="switchTab('decoder')">⚡ Action Scanner</button>
+        <button id="btn-tab-gamma" class="tab-btn" onclick="switchTab('gamma')">💥 Gamma Explosion</button>
         <button id="btn-tab-notifications" class="tab-btn" onclick="switchTab('notifications')">🔔 Notifications</button>
         <button id="btn-tab-retro" class="tab-btn" onclick="switchTab('retro')">🔍 EOD Retrospection</button>
         <button id="btn-tab-ai" class="tab-btn" onclick="switchTab('ai')">🤖 AI Optimizer</button>
@@ -4081,7 +4108,140 @@ def generate_dashboard(symbols):
 
     <!-- Tab: Institutional Algo Decoder & Help -->
     <div id="tab-decoder" class="tab-content">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px; padding:10px 14px; background:rgba(15,23,42,0.7); border:1px solid var(--border); border-radius:8px;">
+            <div style="font-size:12px; color:#94a3b8;">Re-scan all F&amp;O futures (Quantsapp + yfinance) and regenerate dashboard</div>
+            <button type="button" id="btn-regenerate-scan" onclick="regenerateAndScan()" class="btn-reset-filters" style="padding:7px 14px; font-size:12px; font-weight:600; background:var(--primary); color:#fff; border-color:var(--primary);">🔄 Regenerate &amp; Scan All Futures</button>
+        </div>
+        <script>
+        async function regenerateAndScan() {{
+            const btn = document.getElementById('btn-regenerate-scan');
+            if (!btn || btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = '⏳ Scanning & Regenerating...';
+            try {{
+                const res = await fetch('/api/regenerate', {{ method: 'POST' }});
+                if (res.ok) {{
+                    btn.textContent = '✅ Started! Refreshing in ~60s...';
+                    setTimeout(() => location.reload(), 65000);
+                }} else {{
+                    btn.textContent = '❌ Failed (' + res.status + ')';
+                    btn.disabled = false;
+                }}
+            }} catch (e) {{
+                btn.textContent = '❌ Error';
+                btn.disabled = false;
+            }}
+        }}
+        </script>
         {decoder_html}
+    </div>
+
+    <!-- Tab: Gamma Explosion -->
+    <div id="tab-gamma" class="tab-content">
+        <div class="card" style="max-width: 1200px; margin: 0 auto;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+                <div>
+                    <h2 style="margin:0 0 4px 0;">💥 Gamma Explosion Scanner</h2>
+                    <div style="font-size:12px; color:#94a3b8;">Detects potential gamma squeezes using Quantsapp live Option OI unwinding (CE/PE OI Chg &lt; 0) + Futures price move, with on-demand Option Chain check.</div>
+                </div>
+                <button type="button" id="btn-scan-gamma" onclick="scanGammaExplosion()" class="btn-reset-filters" style="padding:7px 14px; font-size:12px; font-weight:600; background:var(--primary); color:#fff; border-color:var(--primary);">🔍 Scan Live Gamma Setups</button>
+            </div>
+            <div id="gamma-status" style="font-size:12px; color:#94a3b8; margin-bottom:10px;">Click "Scan Live Gamma Setups" to query Quantsapp live OI &amp; Futures data.</div>
+            <div class="table-wrap" style="max-height: 620px;">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Symbol</th>
+                            <th>Futures Price</th>
+                            <th>Day Chg %</th>
+                            <th>CE OI Chg</th>
+                            <th>PE OI Chg</th>
+                            <th>Gamma Setup</th>
+                            <th>Option Chain</th>
+                        </tr>
+                    </thead>
+                    <tbody id="gamma-tbody">
+                        <tr><td colspan="7" style="text-align:center; color:#94a3b8;">No scan run yet.</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+        <script>
+        async function scanGammaExplosion() {{
+            const btn = document.getElementById('btn-scan-gamma');
+            const status = document.getElementById('gamma-status');
+            const tbody = document.getElementById('gamma-tbody');
+            btn.disabled = true;
+            status.textContent = 'Querying Quantsapp live OI & Futures...';
+            try {{
+                const [oiRes, futRes] = await Promise.all([
+                    fetch('http://localhost:8000/api/options-oi'),
+                    fetch('http://localhost:8000/api/futures-prices')
+                ]);
+                const oiJson = await oiRes.json();
+                const futJson = await futRes.json();
+                const futMap = {{}};
+                (futJson.data || []).forEach(r => {{ futMap[r.symbol] = r; }});
+                const oiMap = {{}};
+                (oiJson.data || []).forEach(r => {{ oiMap[r.symbol] = r; }});
+
+                // Time-of-day normalized volume pace helper (375m NSE session: 09:15-15:30 IST)
+                const nowIst = new Date(new Date().toLocaleString('en-US', {{ timeZone: 'Asia/Kolkata' }}));
+                const minsOpen = Math.max(15, Math.min(375, (nowIst.getHours() * 60 + nowIst.getMinutes()) - (9 * 60 + 15)));
+                const paceFactor = minsOpen / 375.0;
+
+                const rows = [];
+                const seen = new Set();
+                document.querySelectorAll('#tab-live tbody tr').forEach(tr => {{
+                    const symEl = tr.querySelector('.col-symbol');
+                    if (!symEl) return;
+                    const sym = symEl.innerText.replace('NSE:', '').trim().toUpperCase();
+                    if (seen.has(sym)) return;
+                    seen.add(sym);
+                    const f = futMap[sym] || {{}};
+                    const o = oiMap[sym] || {{}};
+                    const price = f.price != null ? f.price : (tr.querySelector('.col-price')?.innerText.replace(/[^0-9.-]/g, '') || '-');
+                    const chg = f.change_pct != null ? f.change_pct : (parseFloat(tr.getAttribute('data-change')) || 0);
+                    const rsi = parseFloat(tr.getAttribute('data-rsi')) || 50;
+                    const macd45 = parseFloat(tr.getAttribute('data-macd45')) || 0;
+                    const hist15 = parseFloat(tr.getAttribute('data-hist')) || 0;
+                    const ce = o.ce_oi_chg || 0;
+                    const pe = o.pe_oi_chg || 0;
+
+                    let setup = null;
+                    if (ce < 0 && chg > 0.3) setup = '🟢 GAMMA_BULL_SQUEEZE (CE Unwinding)';
+                    else if (pe < 0 && chg < -0.3) setup = '🔴 GAMMA_BEAR_SQUEEZE (PE Unwinding)';
+                    else if (chg >= -0.7 && chg <= 1.0 && rsi >= 58 && rsi <= 68 && hist15 > 0 && macd45 > -1.0) setup = `⚡ PRE_GAMMA_BULL (RSI ${{rsi.toFixed(0)}}, 15mHist+, 45m+)`;
+                    else if (chg <= 0.7 && chg >= -1.0 && rsi >= 32 && rsi <= 42 && hist15 < 0 && macd45 < 1.0) setup = `⚡ PRE_GAMMA_BEAR (RSI ${{rsi.toFixed(0)}}, 15mHist-, 45m-)`;
+                    else if (chg >= -0.7 && chg <= 1.0 && rsi >= 50 && hist15 > 0 && macd45 > -8.0 && macd45 <= -1.0) setup = `🟡 GAMMA_COIL_45M (45m ${{macd45.toFixed(1)}}, 15mHist+)`;
+                    else if (chg >= 2.0) setup = '🚀 GAMMA_BULL_EXPANSION (Momentum + OI)';
+                    else if (chg <= -2.0) setup = '💥 GAMMA_BEAR_EXPANSION (Momentum + OI)';
+                    else if (ce < 0 || pe < 0) setup = '🟡 GAMMA_PRE_SQUEEZE (OI Unwinding)';
+                    if (setup) rows.push({{ symbol: sym, price, chg, ce, pe, setup }});
+                }});
+                if (!rows.length) {{
+                    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center; color:#94a3b8;">No active Gamma Unwinding setups right now.</td></tr>';
+                }} else {{
+                    tbody.innerHTML = rows.map(r => `
+                        <tr>
+                            <td style="font-weight:700; color:#fff;">NSE:${{r.symbol}}</td>
+                            <td>₹${{r.price}}</td>
+                            <td style="font-weight:700; color:${{r.chg >= 0 ? '#34d399' : '#f87171'}};">${{r.chg}}%</td>
+                            <td>${{r.ce}}</td>
+                            <td>${{r.pe}}</td>
+                            <td style="font-weight:600;">${{r.setup}}</td>
+                            <td><a href="http://localhost:8000/api/option-chain/${{r.symbol}}" target="_blank" style="color:#60a5fa; text-decoration:none;">Inspect Chain ↗</a></td>
+                        </tr>
+                    `).join('');
+                }}
+                status.textContent = `Scanned ${{(oiJson.data || []).length}} OI symbols & ${{(futJson.data || []).length}} Futures — found ${{rows.length}} Gamma setups.`;
+            }} catch (e) {{
+                status.textContent = '❌ Error querying localhost:8000: ' + e;
+            }} finally {{
+                btn.disabled = false;
+            }}
+        }}
+        </script>
     </div>
 
     <!-- Tab: Notifications History -->
@@ -4343,7 +4503,11 @@ def generate_dashboard(symbols):
             document.querySelectorAll('.tab-btn').forEach(btn => btn.classList.remove('active'));
             document.querySelectorAll('.tab-content').forEach(content => content.classList.remove('active-content'));
             
-            if (tabName === 'options') {{
+            if (tabName === 'gamma') {{
+                document.getElementById('btn-tab-gamma').classList.add('active');
+                document.getElementById('tab-gamma').classList.add('active-content');
+                localStorage.setItem('activeTab', 'gamma');
+            }} else if (tabName === 'options') {{
                 document.getElementById('btn-tab-options').classList.add('active');
                 document.getElementById('tab-options').classList.add('active-content');
                 localStorage.setItem('activeTab', 'options');

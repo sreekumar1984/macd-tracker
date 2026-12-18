@@ -301,6 +301,20 @@ class TrackerWebHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         global WATCHLIST
         parsed = urlparse(self.path)
+        if parsed.path == '/api/regenerate':
+            def run_regen():
+                try:
+                    poll_and_save(WATCHLIST, force=True)
+                    analyzer.generate_dashboard(WATCHLIST)
+                except Exception as err:
+                    print(f"  ❌ Regenerate & Scan error: {err}")
+            threading.Thread(target=run_regen, daemon=True).start()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.send_cors_headers()
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "started"}).encode('utf-8'))
+            return
         if parsed.path == '/config':
             content_length = int(self.headers['Content-Length'])
             post_data = self.rfile.read(content_length)
@@ -626,14 +640,15 @@ def calculate_45m_macd_batch(watchlist):
 def _fetch_quantsapp_live_map() -> dict:
     """Fetch live F&O price/change snapshot from local Quantsapp service (port 8000)."""
     try:
-        resp = requests.get("http://localhost:8000/api/options-oi", timeout=2)
+        resp = requests.get("http://localhost:8000/api/futures-prices", timeout=2)
         if resp.status_code == 200:
             payload = resp.json()
-            if not payload.get("demo_mode"):
+            rows = payload.get("data", [])
+            if rows:
                 return {
                     f"NSE:{row['symbol']}": row
-                    for row in payload.get("data", [])
-                    if row.get("symbol")
+                    for row in rows
+                    if row.get("symbol") and row.get("price") is not None
                 }
     except Exception:
         pass
@@ -711,14 +726,16 @@ def _poll_and_save_impl(watchlist, force=False):
     FETCH_STATUS["current_symbol"] = "yfinance download"
     macd_45_data = calculate_45m_macd_batch(watchlist)
     
+    quantsapp_map = _fetch_quantsapp_live_map()
     records_to_insert = []
     FETCH_STATUS["message"] = "Processing retrieved data..."
     for item in all_data:
         symbol = item.get("s")
         d_vals = item.get("d", [])
         if len(d_vals) >= 12:
-            close_price = d_vals[0]
-            day_change = d_vals[1]
+            q_row = quantsapp_map.get(symbol)
+            close_price = q_row["price"] if q_row and q_row.get("price") is not None else d_vals[0]
+            day_change = q_row["change_pct"] if q_row and q_row.get("change_pct") is not None else d_vals[1]
             macd_line = d_vals[2]
             signal_line = d_vals[3]
             rsi = d_vals[4]
